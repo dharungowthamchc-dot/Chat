@@ -173,11 +173,14 @@ export function registerSocketHandlers(io, store, options = {}) {
   io.on('connection', (socket) => {
     socket.on('auth:login', (payload = {}, callback) => {
       try {
-        const user = store.upsertUser({
+        const { user, sessionToken } = store.authenticateUser({
           username: payload.username,
           displayName: payload.displayName,
           phone: payload.phone,
           about: payload.about,
+          password: payload.password,
+          sessionToken: payload.sessionToken,
+          biometricToken: payload.biometricToken,
         });
 
         // Clean up prior user binding if this socket switches identity
@@ -214,11 +217,16 @@ export function registerSocketHandlers(io, store, options = {}) {
         broadcastUsersList();
 
         if (typeof callback === 'function') {
-          callback({ ok: true, user: store.getUser(user.id), contacts });
+          callback({ ok: true, user: store.getUser(user.id), contacts, sessionToken });
         }
       } catch (err) {
         if (typeof callback === 'function') {
-          callback({ ok: false, error: err.message || 'Authentication failed' });
+          callback({
+            ok: false,
+            error: err.message || 'Authentication failed',
+            requireBiometric: err.code === 'BIOMETRIC_REQUIRED',
+            user: err.user || null,
+          });
         }
       }
     });
@@ -380,6 +388,47 @@ export function registerSocketHandlers(io, store, options = {}) {
         if (typeof callback === 'function') callback({ ok: false, error: 'User not found' });
         return;
       }
+      broadcastUsersList();
+      if (typeof callback === 'function') callback({ ok: true, user: updated });
+    });
+
+    socket.on('user:change-password', (payload = {}, callback) => {
+      const userId = socket.data.userId;
+      if (!userId) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'Not signed in' });
+        return;
+      }
+      try {
+        const updated = store.changePassword(userId, payload.currentPassword, payload.newPassword);
+        broadcastUsersList();
+        if (typeof callback === 'function') callback({ ok: true, user: updated });
+      } catch (err) {
+        if (typeof callback === 'function') callback({ ok: false, error: err.message || 'Failed to update password' });
+      }
+    });
+
+    socket.on('user:set-biometric-required', (payload = {}, callback) => {
+      const userId = socket.data.userId;
+      if (!userId) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'Not signed in' });
+        return;
+      }
+      try {
+        const updated = store.setRequireBiometric(userId, Boolean(payload.enabled));
+        broadcastUsersList();
+        if (typeof callback === 'function') callback({ ok: true, user: updated });
+      } catch (err) {
+        if (typeof callback === 'function') callback({ ok: false, error: err.message });
+      }
+    });
+
+    socket.on('user:clear-biometrics', (_payload = {}, callback) => {
+      const userId = socket.data.userId;
+      if (!userId) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'Not signed in' });
+        return;
+      }
+      const updated = store.removeWebauthnCredentials(userId);
       broadcastUsersList();
       if (typeof callback === 'function') callback({ ok: true, user: updated });
     });

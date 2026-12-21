@@ -10,7 +10,7 @@ const __dirname = path.dirname(__filename);
 const certsDir = path.resolve(__dirname, '../../certs');
 
 function loadHttpsOptions() {
-  if (process.env.USE_HTTPS === 'false') {
+  if (process.env.USE_HTTPS === 'false' || process.env.RENDER) {
     return null;
   }
   const keyPath = process.env.SSL_KEY_PATH || path.join(certsDir, 'localhost.key');

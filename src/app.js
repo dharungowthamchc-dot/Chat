@@ -6,8 +6,16 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import { Server } from 'socket.io';
-import { createChatStore } from './store.js';
+import { createChatStore, normalizeUserId } from './store.js';
 import { registerSocketHandlers } from './socketHandler.js';
+import {
+  createChallengeStore,
+  signAuthToken,
+  toBase64Url,
+  verifyAuthToken,
+  verifyWebAuthnAssertion,
+  verifyWebAuthnRegistration,
+} from './webauthn.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,7 +44,28 @@ export function createChatApp(options = {}) {
   });
 
   const store = createChatStore(options.dataDir);
+  const challenges = createChallengeStore();
   registerSocketHandlers(io, store, { botDelayMs: options.botDelayMs });
+
+  function resolveRpId(req, requestedRpId) {
+    const originHeader = req.get('origin');
+    let originHost = null;
+    if (originHeader) {
+      try {
+        originHost = new URL(originHeader).hostname;
+      } catch {
+        originHost = null;
+      }
+    }
+    const candidate = String(requestedRpId || originHost || req.hostname || 'localhost').trim().toLowerCase();
+    if (/^(\d+\.){3}\d+$/.test(candidate) || candidate.includes(':')) {
+      throw new Error('Biometric passkeys require a domain name (such as localhost or your HTTPS domain), not a raw IP.');
+    }
+    if (originHost && originHost !== candidate && !originHost.endsWith(`.${candidate}`)) {
+      throw new Error('RP ID does not match request origin.');
+    }
+    return candidate;
+  }
 
   app.use(cors({ origin: corsOrigin, credentials: true }));
   app.use(express.json({ limit: '3mb' }));
@@ -85,14 +114,155 @@ export function createChatApp(options = {}) {
 
   app.post('/api/auth/join', (req, res) => {
     try {
-      const user = store.upsertUser(req.body || {});
+      const { user, sessionToken } = store.authenticateUser(req.body || {});
+      io.emit('users:updated', store.listContactsForUser(null));
       res.json({
         ok: true,
         user,
+        sessionToken,
         contacts: store.listContactsForUser(user.id),
       });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message || 'Invalid user payload' });
+      res.status(err.code === 'BIOMETRIC_REQUIRED' ? 403 : 400).json({
+        ok: false,
+        error: err.message || 'Invalid credentials',
+        requireBiometric: err.code === 'BIOMETRIC_REQUIRED',
+      });
+    }
+  });
+
+  app.post('/api/auth/webauthn/register-options', (req, res) => {
+    try {
+      const { userId, sessionToken, rpId: rawRpId } = req.body || {};
+      const id = normalizeUserId(userId);
+      const tokenPayload = verifyAuthToken(sessionToken, store.getAuthSecret());
+      if (!tokenPayload || tokenPayload.purpose !== 'session' || tokenPayload.sub !== id) {
+        res.status(401).json({ ok: false, error: 'Valid session required to register biometrics.' });
+        return;
+      }
+      const rawUser = store.getRawUser(id);
+      if (!rawUser || rawUser.isBot) {
+        res.status(404).json({ ok: false, error: 'User not found.' });
+        return;
+      }
+      const rpId = resolveRpId(req, rawRpId);
+      const challenge = challenges.issue({ userId: id, rpId, purpose: 'register' });
+      const creds = Array.isArray(rawUser.webauthnCredentials) ? rawUser.webauthnCredentials : [];
+      res.json({
+        ok: true,
+        options: {
+          challenge,
+          rp: { name: 'WhatsChat Messenger', id: rpId },
+          user: {
+            id: toBase64Url(Buffer.from(rawUser.id, 'utf8')),
+            name: rawUser.username,
+            displayName: rawUser.displayName,
+          },
+          pubKeyCredParams: [
+            { type: 'public-key', alg: -7 },
+            { type: 'public-key', alg: -257 },
+          ],
+          authenticatorSelection: {
+            userVerification: 'required',
+            residentKey: 'preferred',
+          },
+          excludeCredentials: creds.map((c) => ({ id: c.id, type: 'public-key' })),
+          timeout: 60000,
+        },
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || 'Could not start biometric registration.' });
+    }
+  });
+
+  app.post('/api/auth/webauthn/register-verify', (req, res) => {
+    try {
+      const { userId, sessionToken, challenge, credential } = req.body || {};
+      const id = normalizeUserId(userId);
+      const tokenPayload = verifyAuthToken(sessionToken, store.getAuthSecret());
+      if (!tokenPayload || tokenPayload.purpose !== 'session' || tokenPayload.sub !== id) {
+        res.status(401).json({ ok: false, error: 'Valid session required.' });
+        return;
+      }
+      const challengeRecord = challenges.consume(challenge, 'register', id);
+      const storedCred = verifyWebAuthnRegistration({
+        challengeRecord,
+        requestOrigin: req.get('origin') || null,
+        credential,
+      });
+      const user = store.addWebauthnCredential(id, storedCred);
+      io.emit('users:updated', store.listContactsForUser(null));
+      res.json({ ok: true, user });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || 'Biometric registration failed.' });
+    }
+  });
+
+  app.post('/api/auth/webauthn/login-options', (req, res) => {
+    try {
+      const { username, rpId: rawRpId } = req.body || {};
+      const id = normalizeUserId(username);
+      const rawUser = store.getRawUser(id);
+      if (!rawUser || rawUser.isBot) {
+        res.status(404).json({ ok: false, error: 'User not found.' });
+        return;
+      }
+      const creds = Array.isArray(rawUser.webauthnCredentials) ? rawUser.webauthnCredentials : [];
+      if (creds.length === 0) {
+        res.status(400).json({
+          ok: false,
+          error: `No biometric passkey enrolled yet for @${id}. Sign in with your password and enable Biometric Verification in Profile.`,
+        });
+        return;
+      }
+      const rpId = resolveRpId(req, rawRpId);
+      const challenge = challenges.issue({ userId: id, rpId, purpose: 'login' });
+      res.json({
+        ok: true,
+        options: {
+          challenge,
+          rpId,
+          allowCredentials: creds.map((c) => ({ id: c.id, type: 'public-key' })),
+          userVerification: 'required',
+          timeout: 60000,
+        },
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || 'Could not start biometric verification.' });
+    }
+  });
+
+  app.post('/api/auth/webauthn/login-verify', (req, res) => {
+    try {
+      const { username, challenge, credential } = req.body || {};
+      const id = normalizeUserId(username);
+      const rawUser = store.getRawUser(id);
+      if (!rawUser || rawUser.isBot) {
+        res.status(404).json({ ok: false, error: 'User not found.' });
+        return;
+      }
+      const challengeRecord = challenges.consume(challenge, 'login', id);
+      const creds = Array.isArray(rawUser.webauthnCredentials) ? rawUser.webauthnCredentials : [];
+      const storedCredential = creds.find((c) => c.id === credential?.id);
+      if (!storedCredential) {
+        res.status(400).json({ ok: false, error: 'Biometric credential does not match this account.' });
+        return;
+      }
+      const nextCount = verifyWebAuthnAssertion({
+        challengeRecord,
+        requestOrigin: req.get('origin') || null,
+        storedCredential,
+        credential,
+      });
+      store.updateWebauthnSignCount(id, storedCredential.id, nextCount);
+      const biometricToken = signAuthToken(
+        { sub: id, purpose: 'biometric' },
+        store.getAuthSecret(),
+        120
+      );
+      res.json({ ok: true, biometricToken, user: store.getUser(id) });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || 'Biometric login failed.' });
     }
   });
 

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import https from 'node:https';
 import os from 'node:os';
@@ -64,9 +65,11 @@ test('End-to-end Socket.IO person-to-person messaging, receipts, typing, reactio
 
   try {
     // 1. Alice signs in while Bob is offline
-    const aliceConn = await loginSocket(url, { username: 'alice', displayName: 'Alice' });
+    const aliceConn = await loginSocket(url, { username: 'alice', displayName: 'Alice', password: 'secret123' });
     aliceClient = aliceConn.client;
     assert.equal(aliceConn.auth.user.id, 'alice');
+    assert.equal(aliceConn.auth.user.hasPassword, true);
+    assert.equal(aliceConn.auth.user.passwordHash, undefined);
 
     // 2. Alice sends an offline message to Bob -> status should be 'sent'
     const sentAck = await new Promise((resolve) => {
@@ -77,7 +80,7 @@ test('End-to-end Socket.IO person-to-person messaging, receipts, typing, reactio
 
     // 3. Bob comes online -> Alice should receive delivery receipt upgrade
     const deliveredPromise = waitForEvent(aliceClient, 'messages:status-bulk');
-    const bobConn = await loginSocket(url, { username: 'bob', displayName: 'Bob' });
+    const bobConn = await loginSocket(url, { username: 'bob', displayName: 'Bob', password: 'bobpass' });
     bobClient = bobConn.client;
 
     const deliveredEvent = await deliveredPromise;
@@ -173,25 +176,26 @@ test('End-to-end Socket.IO person-to-person messaging, receipts, typing, reactio
     const createRes = await new Promise((resolve) => {
       aliceClient.emit(
         'user:create',
-        { username: 'priya', displayName: 'Priya Sharma', about: 'New here!' },
+        { username: 'priya', displayName: 'Priya Sharma', about: 'New here!', password: 'priyapass' },
         resolve
       );
     });
     assert.equal(createRes.ok, true);
     assert.equal(createRes.user.id, 'priya');
+    assert.equal(createRes.user.hasPassword, true);
 
     const updatedUsers = await bobUsersPromise;
     assert.ok(updatedUsers.some((u) => u.id === 'priya' && u.displayName === 'Priya Sharma'));
 
     // Duplicate user creation is rejected gracefully
     const dupRes = await new Promise((resolve) => {
-      aliceClient.emit('user:create', { username: 'priya', displayName: 'Duplicate' }, resolve);
+      aliceClient.emit('user:create', { username: 'priya', displayName: 'Duplicate', password: 'other' }, resolve);
     });
     assert.equal(dupRes.ok, false);
     assert.equal(dupRes.existingUser.id, 'priya');
 
-    // Newly added user can sign in and chat immediately with Alice
-    const priyaConn = await loginSocket(url, { username: 'priya' });
+    // Newly added user can sign in with password and chat immediately with Alice
+    const priyaConn = await loginSocket(url, { username: 'priya', password: 'priyapass' });
     const aliceGetsPriyaMsg = waitForEvent(aliceClient, 'message:new');
     priyaConn.client.emit('message:send', { recipientId: 'alice', text: 'Hi Alice, I just joined!' });
     const priyaMsg = await aliceGetsPriyaMsg;
@@ -342,15 +346,194 @@ test('HTTPS + WSS Socket.IO server serves health endpoint and connects with loca
     await new Promise((resolve, reject) => {
       sslClient.on('connect_error', reject);
       sslClient.on('connect', () => {
-        sslClient.emit('auth:login', { username: 'ssl_tester', displayName: 'SSL Tester' }, (res) => {
-          assert.equal(res.ok, true);
-          assert.equal(res.user.id, 'ssl_tester');
-          resolve();
-        });
+        sslClient.emit(
+          'auth:login',
+          { username: 'ssl_tester', displayName: 'SSL Tester', password: 'sslpassword' },
+          (res) => {
+            assert.equal(res.ok, true);
+            assert.equal(res.user.id, 'ssl_tester');
+            resolve();
+          }
+        );
       });
     });
   } finally {
     sslClient?.disconnect();
+    await new Promise((resolve) => io.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+function buildMinimalCborAttestation(authDataBuf) {
+  // CBOR map(1): text(8) "authData" -> bytes(len) authDataBuf
+  const header = Buffer.from([0xa1, 0x68, ...Buffer.from('authData', 'utf8')]);
+  let bytesHeader;
+  if (authDataBuf.length < 24) {
+    bytesHeader = Buffer.from([0x40 + authDataBuf.length]);
+  } else if (authDataBuf.length < 256) {
+    bytesHeader = Buffer.from([0x58, authDataBuf.length]);
+  } else {
+    bytesHeader = Buffer.alloc(3);
+    bytesHeader[0] = 0x59;
+    bytesHeader.writeUInt16BE(authDataBuf.length, 1);
+  }
+  return Buffer.concat([header, bytesHeader, authDataBuf]);
+}
+
+test('Password enforcement, password change, and cryptographic WebAuthn biometric login & 2FA', async () => {
+  const dataDir = createTempDir();
+  const { server, io } = createChatApp({ dataDir, corsOrigin: '*' });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let socketClient;
+  try {
+    // 1. Register user with password
+    const join1 = await fetch(`${baseUrl}/api/auth/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'secure_user', displayName: 'Secure User', password: 'myPassword1!' }),
+    }).then((r) => r.json());
+    assert.equal(join1.ok, true);
+    assert.ok(join1.sessionToken);
+    assert.equal(join1.user.hasPassword, true);
+    assert.equal(join1.user.passwordHash, undefined);
+
+    // 2. Wrong password is rejected
+    const badJoin = await fetch(`${baseUrl}/api/auth/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'secure_user', password: 'wrong' }),
+    }).then((r) => r.json());
+    assert.equal(badJoin.ok, false);
+
+    // 3. Simulated WebAuthn biometric registration using ES256 P-256 keypair
+    const regOptsRes = await fetch(`${baseUrl}/api/auth/webauthn/register-options`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost' },
+      body: JSON.stringify({ userId: 'secure_user', sessionToken: join1.sessionToken, rpId: 'localhost' }),
+    }).then((r) => r.json());
+    assert.equal(regOptsRes.ok, true);
+
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const jwk = publicKey.export({ format: 'jwk' });
+    const xBuf = Buffer.from(jwk.x, 'base64url');
+    const yBuf = Buffer.from(jwk.y, 'base64url');
+    // Minimal CBOR COSE EC2 P-256 key map: {1: 2, 3: -7, -1: 1, -2: x(32), -3: y(32)}
+    const coseBuf = Buffer.concat([
+      Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]),
+      xBuf,
+      Buffer.from([0x22, 0x58, 0x20]),
+      yBuf,
+    ]);
+    const credId = crypto.randomBytes(16);
+    const rpIdHash = crypto.createHash('sha256').update('localhost').digest();
+    const regAuthData = Buffer.alloc(55 + credId.length + coseBuf.length);
+    rpIdHash.copy(regAuthData, 0);
+    regAuthData[32] = 0x45; // UP + UV + AT
+    regAuthData.writeUInt32BE(1, 33);
+    regAuthData.writeUInt16BE(credId.length, 53);
+    credId.copy(regAuthData, 55);
+    coseBuf.copy(regAuthData, 55 + credId.length);
+
+    const regClientData = Buffer.from(
+      JSON.stringify({
+        type: 'webauthn.create',
+        challenge: regOptsRes.options.challenge,
+        origin: 'http://localhost',
+      })
+    );
+
+    const regVerifyRes = await fetch(`${baseUrl}/api/auth/webauthn/register-verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost' },
+      body: JSON.stringify({
+        userId: 'secure_user',
+        sessionToken: join1.sessionToken,
+        challenge: regOptsRes.options.challenge,
+        credential: {
+          id: credId.toString('base64url'),
+          label: 'Test Fingerprint',
+          response: {
+            clientDataJSON: regClientData.toString('base64url'),
+            attestationObject: buildMinimalCborAttestation(regAuthData).toString('base64url'),
+          },
+        },
+      }),
+    }).then((r) => r.json());
+    assert.equal(regVerifyRes.ok, true);
+    assert.equal(regVerifyRes.user.hasBiometric, true);
+
+    // 4. Enable 2FA requireBiometric over Socket.IO and verify password-only login asks for biometrics
+    const conn = await loginSocket(baseUrl, { username: 'secure_user', sessionToken: join1.sessionToken });
+    socketClient = conn.client;
+    const twoFaRes = await new Promise((resolve) => {
+      socketClient.emit('user:set-biometric-required', { enabled: true }, resolve);
+    });
+    assert.equal(twoFaRes.ok, true);
+    assert.equal(twoFaRes.user.requireBiometric, true);
+
+    const pwdOnlyWith2Fa = await fetch(`${baseUrl}/api/auth/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'secure_user', password: 'myPassword1!' }),
+    }).then((r) => r.json());
+    assert.equal(pwdOnlyWith2Fa.ok, false);
+    assert.equal(pwdOnlyWith2Fa.requireBiometric, true);
+
+    // 5. Perform cryptographic WebAuthn login assertion
+    const loginOptsRes = await fetch(`${baseUrl}/api/auth/webauthn/login-options`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost' },
+      body: JSON.stringify({ username: 'secure_user', rpId: 'localhost' }),
+    }).then((r) => r.json());
+    assert.equal(loginOptsRes.ok, true);
+
+    const assertAuthData = Buffer.alloc(37);
+    rpIdHash.copy(assertAuthData, 0);
+    assertAuthData[32] = 0x05; // UP + UV
+    assertAuthData.writeUInt32BE(2, 33);
+
+    const assertClientData = Buffer.from(
+      JSON.stringify({
+        type: 'webauthn.get',
+        challenge: loginOptsRes.options.challenge,
+        origin: 'http://localhost',
+      })
+    );
+    const clientDataHash = crypto.createHash('sha256').update(assertClientData).digest();
+    const signature = crypto.sign('sha256', Buffer.concat([assertAuthData, clientDataHash]), privateKey);
+
+    const loginVerifyRes = await fetch(`${baseUrl}/api/auth/webauthn/login-verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost' },
+      body: JSON.stringify({
+        username: 'secure_user',
+        challenge: loginOptsRes.options.challenge,
+        credential: {
+          id: credId.toString('base64url'),
+          response: {
+            clientDataJSON: assertClientData.toString('base64url'),
+            authenticatorData: assertAuthData.toString('base64url'),
+            signature: signature.toString('base64url'),
+          },
+        },
+      }),
+    }).then((r) => r.json());
+    assert.equal(loginVerifyRes.ok, true);
+    assert.ok(loginVerifyRes.biometricToken);
+
+    // Complete socket auth with biometricToken
+    const bioSocketConn = await loginSocket(baseUrl, {
+      username: 'secure_user',
+      biometricToken: loginVerifyRes.biometricToken,
+    });
+    assert.equal(bioSocketConn.auth.user.id, 'secure_user');
+    bioSocketConn.client.disconnect();
+  } finally {
+    socketClient?.disconnect();
     await new Promise((resolve) => io.close(resolve));
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(dataDir, { recursive: true, force: true });

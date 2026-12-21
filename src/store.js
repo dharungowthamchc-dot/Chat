@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { signAuthToken, verifyAuthToken } from './webauthn.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,6 +51,31 @@ function pickAvatarColor(userId) {
     hash = (hash * 31 + userId.charCodeAt(i)) >>> 0;
   }
   return AVATAR_PALETTE[hash % AVATAR_PALETTE.length];
+}
+
+export function hashPassword(password) {
+  const raw = String(password || '');
+  if (raw.length < 4 || raw.length > 128) {
+    throw new Error('Password must be between 4 and 128 characters.');
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(raw, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password, storedHash) {
+  if (!password || !storedHash || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, hex] = parts;
+  if (!salt || !hex) return false;
+  try {
+    const derived = crypto.scryptSync(String(password), salt, 64);
+    const expected = Buffer.from(hex, 'hex');
+    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 function createSeedState() {
@@ -103,6 +129,7 @@ function createSeedState() {
     },
     messages: [],
     notes: {},
+    authSecret: crypto.randomBytes(32).toString('hex'),
   };
 }
 
@@ -125,6 +152,7 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
           users: { ...seed.users, ...(parsed.users || {}) },
           messages: Array.isArray(parsed.messages) ? parsed.messages : [],
           notes: parsed.notes && typeof parsed.notes === 'object' ? parsed.notes : {},
+          authSecret: parsed.authSecret || seed.authSecret,
         };
       }
     } catch {
@@ -170,7 +198,19 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     return Boolean(sockets && sockets.size > 0);
   }
 
-  function upsertUser({ username, displayName, phone, about }) {
+  function getAuthSecret() {
+    return process.env.AUTH_SECRET || state.authSecret;
+  }
+
+  function upsertUser({
+    username,
+    displayName,
+    phone,
+    about,
+    passwordHash,
+    webauthnCredentials,
+    requireBiometric,
+  }) {
     const id = normalizeUserId(username);
     if (!id) {
       throw new Error('Username must contain letters or numbers.');
@@ -191,10 +231,17 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
       id,
       username: id,
       displayName: cleanName || id,
-      phone: String(phone || existing?.phone || `+1 555-${String(id.length * 137).padStart(4, '0').slice(-4)}`).slice(0, 24),
+      phone: String(
+        phone || existing?.phone || `+1 555-${String(id.length * 137).padStart(4, '0').slice(-4)}`
+      ).slice(0, 24),
       about: cleanAbout,
       avatarColor: existing?.avatarColor || pickAvatarColor(id),
       isBot: false,
+      passwordHash: passwordHash ?? existing?.passwordHash ?? null,
+      webauthnCredentials:
+        webauthnCredentials ?? (Array.isArray(existing?.webauthnCredentials) ? existing.webauthnCredentials : []),
+      requireBiometric:
+        typeof requireBiometric === 'boolean' ? requireBiometric : Boolean(existing?.requireBiometric),
       lastSeen: now,
       createdAt: existing?.createdAt || now,
     };
@@ -204,7 +251,70 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     return serializeUser(user);
   }
 
-  function createUser({ username, displayName, phone, about }) {
+  function authenticateUser({
+    username,
+    displayName,
+    phone,
+    about,
+    password,
+    sessionToken,
+    biometricToken,
+  }) {
+    const id = normalizeUserId(username);
+    if (!id) {
+      throw new Error('Username must contain letters or numbers.');
+    }
+    if (id === BOT_USER_ID) {
+      throw new Error('That username is reserved for the assistant bot.');
+    }
+
+    const secret = getAuthSecret();
+    const existing = state.users[id];
+
+    if (sessionToken) {
+      const verified = verifyAuthToken(sessionToken, secret);
+      if (verified && verified.purpose === 'session' && verified.sub === id && existing) {
+        const user = upsertUser({ username: id });
+        return { user, sessionToken };
+      }
+    }
+
+    if (biometricToken) {
+      const bioVerified = verifyAuthToken(biometricToken, secret);
+      if (bioVerified && bioVerified.purpose === 'biometric' && bioVerified.sub === id && existing) {
+        const user = upsertUser({ username: id });
+        const freshSession = signAuthToken({ sub: id, purpose: 'session' }, secret, 7 * 24 * 3600);
+        return { user, sessionToken: freshSession };
+      }
+    }
+
+    let nextHash = existing?.passwordHash || null;
+    if (existing?.passwordHash) {
+      if (!verifyPassword(password, existing.passwordHash)) {
+        throw new Error(`Invalid password for @${id}.`);
+      }
+      if (existing.requireBiometric && existing.webauthnCredentials?.length > 0) {
+        const err = new Error('Biometric verification is required for this account.');
+        err.code = 'BIOMETRIC_REQUIRED';
+        err.user = serializeUser(existing);
+        throw err;
+      }
+    } else {
+      nextHash = hashPassword(password);
+    }
+
+    const user = upsertUser({
+      username: id,
+      displayName,
+      phone,
+      about,
+      passwordHash: nextHash,
+    });
+    const freshSession = signAuthToken({ sub: id, purpose: 'session' }, secret, 7 * 24 * 3600);
+    return { user, sessionToken: freshSession };
+  }
+
+  function createUser({ username, displayName, phone, about, password }) {
     const id = normalizeUserId(username);
     if (!id) {
       throw new Error('Username must contain letters or numbers.');
@@ -218,7 +328,73 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
       err.existingUser = serializeUser(state.users[id]);
       throw err;
     }
-    return upsertUser({ username: id, displayName, phone, about });
+    const passwordHash = hashPassword(password);
+    return upsertUser({ username: id, displayName, phone, about, passwordHash });
+  }
+
+  function changePassword(userId, currentPassword, newPassword) {
+    const existing = state.users[userId];
+    if (!existing || existing.isBot) {
+      throw new Error('User not found.');
+    }
+    if (existing.passwordHash && !verifyPassword(currentPassword, existing.passwordHash)) {
+      throw new Error('Current password is incorrect.');
+    }
+    existing.passwordHash = hashPassword(newPassword);
+    schedulePersist();
+    return serializeUser(existing);
+  }
+
+  function addWebauthnCredential(userId, credential) {
+    const existing = state.users[userId];
+    if (!existing || existing.isBot) {
+      throw new Error('User not found.');
+    }
+    if (!Array.isArray(existing.webauthnCredentials)) {
+      existing.webauthnCredentials = [];
+    }
+    const idx = existing.webauthnCredentials.findIndex((c) => c.id === credential.id);
+    if (idx >= 0) {
+      existing.webauthnCredentials[idx] = credential;
+    } else {
+      existing.webauthnCredentials.push(credential);
+    }
+    schedulePersist();
+    return serializeUser(existing);
+  }
+
+  function updateWebauthnSignCount(userId, credentialId, nextCount) {
+    const existing = state.users[userId];
+    if (!existing || !Array.isArray(existing.webauthnCredentials)) return;
+    const cred = existing.webauthnCredentials.find((c) => c.id === credentialId);
+    if (cred) {
+      cred.signCount = nextCount;
+      schedulePersist();
+    }
+  }
+
+  function removeWebauthnCredentials(userId) {
+    const existing = state.users[userId];
+    if (!existing || existing.isBot) return null;
+    existing.webauthnCredentials = [];
+    existing.requireBiometric = false;
+    schedulePersist();
+    return serializeUser(existing);
+  }
+
+  function setRequireBiometric(userId, enabled) {
+    const existing = state.users[userId];
+    if (!existing || existing.isBot) return null;
+    if (enabled && (!Array.isArray(existing.webauthnCredentials) || existing.webauthnCredentials.length === 0)) {
+      throw new Error('Register a biometric passkey first before requiring 2FA.');
+    }
+    existing.requireBiometric = Boolean(enabled);
+    schedulePersist();
+    return serializeUser(existing);
+  }
+
+  function getRawUser(userId) {
+    return state.users[normalizeUserId(userId)] || null;
   }
 
   function updateUserProfile(userId, { displayName, about }) {
@@ -236,9 +412,22 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
   }
 
   function serializeUser(user) {
+    const creds = Array.isArray(user.webauthnCredentials) ? user.webauthnCredentials : [];
     return {
-      ...user,
+      id: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      phone: user.phone,
+      about: user.about,
+      avatarColor: user.avatarColor,
+      isBot: Boolean(user.isBot),
       online: isUserOnline(user.id),
+      hasPassword: Boolean(user.passwordHash),
+      hasBiometric: creds.length > 0,
+      biometricCount: creds.length,
+      requireBiometric: Boolean(user.requireBiometric),
+      lastSeen: user.lastSeen,
+      createdAt: user.createdAt,
     };
   }
 
@@ -471,7 +660,15 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
 
   return {
     upsertUser,
+    authenticateUser,
     createUser,
+    changePassword,
+    addWebauthnCredential,
+    updateWebauthnSignCount,
+    removeWebauthnCredentials,
+    setRequireBiometric,
+    getAuthSecret,
+    getRawUser,
     updateUserProfile,
     registerSocket,
     unregisterSocket,
