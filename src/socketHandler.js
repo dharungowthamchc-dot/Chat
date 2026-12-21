@@ -1,0 +1,510 @@
+import crypto from 'node:crypto';
+import { BOT_USER_ID, getConversationId } from './store.js';
+import { generateBotReply } from './botService.js';
+
+const ALLOWED_IMAGE_RE = /^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
+const ALLOWED_AUDIO_RE =
+  /^data:audio\/(webm|ogg|mp4|mpeg|wav|aac|x-m4a)(?:;codecs=[a-zA-Z0-9._-]+)?;base64,[A-Za-z0-9+/=]+$/;
+const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024; // 3 MB base64 cap
+
+function validateAttachment(attachment) {
+  if (!attachment) return null;
+  const dataUrl = String(attachment.dataUrl || '');
+  const isImage = ALLOWED_IMAGE_RE.test(dataUrl);
+  const isAudio = !isImage && ALLOWED_AUDIO_RE.test(dataUrl);
+  if ((!isImage && !isAudio) || dataUrl.length > MAX_ATTACHMENT_BYTES) {
+    throw new Error(
+      'Only PNG/JPEG/GIF/WebP images or WebM/OGG/MP3/WAV/M4A audio under 3 MB are supported.'
+    );
+  }
+  const defaultName = isAudio ? 'voice-message.webm' : 'image';
+  const name = String(attachment.name || defaultName).slice(0, 80);
+  const mimeType = dataUrl.slice(5, dataUrl.indexOf(';base64,'));
+  const result = {
+    name,
+    dataUrl,
+    mimeType,
+    kind: isAudio ? 'audio' : 'image',
+  };
+  if (isAudio && Number.isFinite(Number(attachment.durationSeconds))) {
+    result.durationSeconds = Math.max(0, Math.min(3600, Math.round(Number(attachment.durationSeconds))));
+  }
+  return result;
+}
+
+function emitToParticipants(io, conversationId, event, payload) {
+  const participants = String(conversationId || '').split(':').filter(Boolean);
+  for (const participantId of participants) {
+    io.to(`user:${participantId}`).emit(event, payload);
+  }
+}
+
+/**
+ * Registers all Socket.IO real-time messaging, presence, typing, and bot handlers.
+ * @param {import('socket.io').Server} io
+ * @param {ReturnType<import('./store.js').createChatStore>} store
+ * @param {{ botDelayMs?: number }} [options]
+ */
+export function registerSocketHandlers(io, store, options = {}) {
+  const botDelayMs = typeof options.botDelayMs === 'number' ? options.botDelayMs : 450;
+  /** @type {Map<string, { callId: string, callerId: string, calleeId: string, callType: 'video' | 'audio', status: 'ringing' | 'active', startedAt: number, connectedAt: number | null }>} */
+  const activeCalls = new Map();
+
+  function formatCallDuration(ms) {
+    const totalSec = Math.max(0, Math.round(ms / 1000));
+    const mins = String(Math.floor(totalSec / 60)).padStart(2, '0');
+    const secs = String(totalSec % 60).padStart(2, '0');
+    return `${mins}:${secs}`;
+  }
+
+  function relayCallSignal(socket, payload, eventName, extraFields) {
+    const userId = socket.data.userId;
+    const call = activeCalls.get(String(payload?.callId || ''));
+    if (!userId || !call) return;
+    const otherId =
+      call.callerId === userId ? call.calleeId : call.calleeId === userId ? call.callerId : null;
+    if (!otherId) return;
+    io.to(`user:${otherId}`).emit(eventName, {
+      callId: call.callId,
+      fromUserId: userId,
+      ...extraFields(payload),
+    });
+  }
+
+  function findCallForUser(userId) {
+    for (const call of activeCalls.values()) {
+      if (call.callerId === userId || call.calleeId === userId) {
+        return call;
+      }
+    }
+    return null;
+  }
+
+  function finalizeCall(callId, endedBy, reason = 'ended') {
+    const call = activeCalls.get(callId);
+    if (!call) return;
+    activeCalls.delete(callId);
+
+    const conversationId = getConversationId(call.callerId, call.calleeId);
+    emitToParticipants(io, conversationId, 'call:ended', {
+      callId,
+      endedBy,
+      reason,
+    });
+
+    const isVideo = call.callType === 'video';
+    const label = isVideo ? 'Video call' : 'Voice call';
+    const icon = isVideo ? '📹' : '📞';
+
+    let summaryText;
+    if (call.connectedAt) {
+      summaryText = `${icon} ${label} • ${formatCallDuration(Date.now() - call.connectedAt)}`;
+    } else if (reason === 'declined') {
+      summaryText = `📵 ${label} declined`;
+    } else if (reason === 'busy') {
+      summaryText = `📵 ${label} busy`;
+    } else {
+      summaryText = `📵 Missed ${label.toLowerCase()}`;
+    }
+
+    try {
+      const logMsg = store.addMessage({
+        senderId: call.callerId,
+        recipientId: call.calleeId,
+        text: summaryText,
+        type: 'system',
+        conversationId,
+      });
+      emitToParticipants(io, conversationId, 'message:new', logMsg);
+    } catch (err) {
+      console.error('Failed to log call message:', err);
+    }
+  }
+
+  function broadcastUsersList() {
+    io.emit('users:updated', store.listContactsForUser(null));
+  }
+
+  function scheduleBotReply({ senderId, senderName, recipientId, text, attachment, replyToMessage }) {
+    const isDirectBotChat = recipientId === BOT_USER_ID;
+    const conversationId = getConversationId(senderId, recipientId);
+
+    const typingPayload = isDirectBotChat
+      ? { userId: BOT_USER_ID, peerId: senderId, isTyping: true }
+      : { userId: BOT_USER_ID, peerId: recipientId, conversationId, isTyping: true };
+
+    emitToParticipants(io, conversationId, 'typing:update', typingPayload);
+
+    setTimeout(() => {
+      try {
+        const replyText = generateBotReply({ text, attachment, senderId, senderName, store });
+        const botMessage = store.addMessage({
+          senderId: BOT_USER_ID,
+          recipientId: isDirectBotChat ? senderId : recipientId,
+          text: replyText,
+          type: 'text',
+          isBotReply: true,
+          conversationId,
+          replyTo: !isDirectBotChat && replyToMessage
+            ? {
+                id: replyToMessage.id,
+                senderId: replyToMessage.senderId,
+                senderName: replyToMessage.senderName,
+                text: replyToMessage.text,
+              }
+            : null,
+        });
+
+        emitToParticipants(io, conversationId, 'typing:update', {
+          ...typingPayload,
+          isTyping: false,
+        });
+        emitToParticipants(io, conversationId, 'message:new', botMessage);
+      } catch (err) {
+        emitToParticipants(io, conversationId, 'typing:update', {
+          ...typingPayload,
+          isTyping: false,
+        });
+        console.error('Bot reply failed:', err);
+      }
+    }, botDelayMs);
+  }
+
+  io.on('connection', (socket) => {
+    socket.on('auth:login', (payload = {}, callback) => {
+      try {
+        const user = store.upsertUser({
+          username: payload.username,
+          displayName: payload.displayName,
+          phone: payload.phone,
+          about: payload.about,
+        });
+
+        // Clean up prior user binding if this socket switches identity
+        const previousUserId = socket.data.userId;
+        if (previousUserId && previousUserId !== user.id) {
+          socket.leave(`user:${previousUserId}`);
+          store.unregisterSocket(previousUserId, socket.id);
+        }
+
+        socket.data.userId = user.id;
+        socket.join(`user:${user.id}`);
+        store.registerSocket(user.id, socket.id);
+
+        // Mark offline messages addressed to this user as delivered
+        const deliveredBySender = store.markPendingDeliveredForUser(user.id);
+        for (const [senderId, items] of deliveredBySender.entries()) {
+          const byConversation = new Map();
+          for (const item of items) {
+            if (!byConversation.has(item.conversationId)) {
+              byConversation.set(item.conversationId, []);
+            }
+            byConversation.get(item.conversationId).push(item.id);
+          }
+          for (const [conversationId, messageIds] of byConversation.entries()) {
+            io.to(`user:${senderId}`).emit('messages:status-bulk', {
+              conversationId,
+              messageIds,
+              status: 'delivered',
+            });
+          }
+        }
+
+        const contacts = store.listContactsForUser(user.id);
+        broadcastUsersList();
+
+        if (typeof callback === 'function') {
+          callback({ ok: true, user: store.getUser(user.id), contacts });
+        }
+      } catch (err) {
+        if (typeof callback === 'function') {
+          callback({ ok: false, error: err.message || 'Authentication failed' });
+        }
+      }
+    });
+
+    socket.on('message:send', (payload = {}, callback) => {
+      const senderId = socket.data.userId;
+      if (!senderId) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'Not signed in' });
+        return;
+      }
+
+      try {
+        const recipientId = String(payload.recipientId || '').trim();
+        const text = String(payload.text || '').trim();
+        const attachment = validateAttachment(payload.attachment);
+
+        if (!recipientId) {
+          throw new Error('Recipient is required.');
+        }
+        if (!text && !attachment) {
+          throw new Error('Message text or attachment is required.');
+        }
+
+        const message = store.addMessage({
+          senderId,
+          recipientId,
+          text,
+          type: attachment ? attachment.kind : 'text',
+          replyTo: payload.replyTo || null,
+          attachment,
+        });
+
+        emitToParticipants(io, message.conversationId, 'message:new', message);
+
+        if (typeof callback === 'function') {
+          callback({ ok: true, message });
+        }
+
+        const isDirectBot = recipientId === BOT_USER_ID;
+        const isInlineBotMention = /^@bot\b/i.test(text);
+        if (isDirectBot || isInlineBotMention) {
+          const sender = store.getUser(senderId);
+          scheduleBotReply({
+            senderId,
+            senderName: sender?.displayName || senderId,
+            recipientId,
+            text,
+            attachment,
+            replyToMessage: message,
+          });
+        }
+      } catch (err) {
+        if (typeof callback === 'function') {
+          callback({ ok: false, error: err.message || 'Failed to send message' });
+        }
+      }
+    });
+
+    socket.on('typing:start', (payload = {}) => {
+      const userId = socket.data.userId;
+      const recipientId = String(payload.recipientId || '').trim();
+      if (!userId || !recipientId || recipientId === BOT_USER_ID) return;
+
+      io.to(`user:${recipientId}`).emit('typing:update', {
+        userId,
+        peerId: recipientId,
+        conversationId: getConversationId(userId, recipientId),
+        isTyping: true,
+      });
+    });
+
+    socket.on('typing:stop', (payload = {}) => {
+      const userId = socket.data.userId;
+      const recipientId = String(payload.recipientId || '').trim();
+      if (!userId || !recipientId || recipientId === BOT_USER_ID) return;
+
+      io.to(`user:${recipientId}`).emit('typing:update', {
+        userId,
+        peerId: recipientId,
+        conversationId: getConversationId(userId, recipientId),
+        isTyping: false,
+      });
+    });
+
+    socket.on('messages:read', (payload = {}) => {
+      const readerId = socket.data.userId;
+      const peerId = String(payload.peerId || '').trim();
+      if (!readerId || !peerId) return;
+
+      const { conversationId, messageIds } = store.markConversationRead(readerId, peerId);
+      if (messageIds.length > 0) {
+        emitToParticipants(io, conversationId, 'messages:status-bulk', {
+          conversationId,
+          messageIds,
+          status: 'read',
+          readBy: readerId,
+        });
+      }
+    });
+
+    socket.on('message:react', (payload = {}) => {
+      const userId = socket.data.userId;
+      if (!userId) return;
+      const updated = store.toggleReaction(payload.messageId, userId, payload.emoji);
+      if (updated) {
+        emitToParticipants(io, updated.conversationId, 'message:updated', updated);
+      }
+    });
+
+    socket.on('message:delete', (payload = {}) => {
+      const userId = socket.data.userId;
+      if (!userId) return;
+      const updated = store.deleteMessageForEveryone(payload.messageId, userId);
+      if (updated) {
+        emitToParticipants(io, updated.conversationId, 'message:updated', updated);
+      }
+    });
+
+    socket.on('chat:clear', (payload = {}, callback) => {
+      const userId = socket.data.userId;
+      const peerId = String(payload.peerId || '').trim();
+      if (!userId || !peerId) {
+        if (typeof callback === 'function') callback({ ok: false });
+        return;
+      }
+      const conversationId = store.clearConversation(userId, peerId);
+      emitToParticipants(io, conversationId, 'chat:cleared', { conversationId });
+      if (typeof callback === 'function') callback({ ok: true, conversationId });
+    });
+
+    socket.on('user:create', (payload = {}, callback) => {
+      if (!socket.data.userId) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'Not signed in' });
+        return;
+      }
+      try {
+        const user = store.createUser(payload || {});
+        broadcastUsersList();
+        if (typeof callback === 'function') callback({ ok: true, user });
+      } catch (err) {
+        if (typeof callback === 'function') {
+          callback({
+            ok: false,
+            error: err.message || 'Could not add user',
+            existingUser: err.existingUser || null,
+          });
+        }
+      }
+    });
+
+    socket.on('user:update-profile', (payload = {}, callback) => {
+      const userId = socket.data.userId;
+      if (!userId) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'Not signed in' });
+        return;
+      }
+      const updated = store.updateUserProfile(userId, payload);
+      if (!updated) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'User not found' });
+        return;
+      }
+      broadcastUsersList();
+      if (typeof callback === 'function') callback({ ok: true, user: updated });
+    });
+
+    socket.on('call:invite', (payload = {}, callback) => {
+      const callerId = socket.data.userId;
+      const targetUserId = String(payload.targetUserId || '').trim();
+      const callType = payload.callType === 'audio' ? 'audio' : 'video';
+
+      if (!callerId) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'Not signed in' });
+        return;
+      }
+      if (!targetUserId || targetUserId === callerId) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'Invalid call recipient' });
+        return;
+      }
+      if (targetUserId === BOT_USER_ID) {
+        if (typeof callback === 'function') {
+          callback({ ok: false, error: 'WhatsBot AI supports text chat only.' });
+        }
+        return;
+      }
+      const callee = store.getUser(targetUserId);
+      if (!callee) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'User not found' });
+        return;
+      }
+      if (!store.isUserOnline(targetUserId)) {
+        if (typeof callback === 'function') {
+          callback({ ok: false, reason: 'offline', error: `${callee.displayName} is currently offline.` });
+        }
+        return;
+      }
+      if (findCallForUser(callerId) || findCallForUser(targetUserId)) {
+        if (typeof callback === 'function') {
+          callback({ ok: false, reason: 'busy', error: `${callee.displayName} is currently on another call.` });
+        }
+        return;
+      }
+
+      const caller = store.getUser(callerId);
+      const callId = crypto.randomUUID();
+      activeCalls.set(callId, {
+        callId,
+        callerId,
+        calleeId: targetUserId,
+        callType,
+        status: 'ringing',
+        startedAt: Date.now(),
+        connectedAt: null,
+      });
+
+      io.to(`user:${targetUserId}`).emit('call:incoming', {
+        callId,
+        callType,
+        fromUser: caller,
+      });
+
+      if (typeof callback === 'function') {
+        callback({ ok: true, callId, callee });
+      }
+    });
+
+    socket.on('call:accept', (payload = {}, callback) => {
+      const userId = socket.data.userId;
+      const callId = String(payload.callId || '');
+      const call = activeCalls.get(callId);
+      if (!userId || !call || call.calleeId !== userId) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'Call is no longer active' });
+        return;
+      }
+      call.status = 'active';
+      call.connectedAt = Date.now();
+      io.to(`user:${call.callerId}`).emit('call:accepted', {
+        callId,
+        byUserId: userId,
+      });
+      socket.to(`user:${userId}`).emit('call:sync-close', { callId });
+      if (typeof callback === 'function') callback({ ok: true });
+    });
+
+    socket.on('call:offer', (payload = {}) => {
+      relayCallSignal(socket, payload, 'call:offer', (p) => ({ sdp: p.sdp }));
+    });
+
+    socket.on('call:answer', (payload = {}) => {
+      relayCallSignal(socket, payload, 'call:answer', (p) => ({ sdp: p.sdp }));
+    });
+
+    socket.on('call:ice-candidate', (payload = {}) => {
+      relayCallSignal(socket, payload, 'call:ice-candidate', (p) => ({ candidate: p.candidate }));
+    });
+
+    socket.on('call:media-state', (payload = {}) => {
+      relayCallSignal(socket, payload, 'call:media-state', (p) => ({
+        videoEnabled: Boolean(p.videoEnabled),
+        audioEnabled: Boolean(p.audioEnabled),
+      }));
+    });
+
+    socket.on('call:end', (payload = {}) => {
+      const userId = socket.data.userId;
+      const callId = String(payload.callId || '');
+      const call = activeCalls.get(callId);
+      if (!userId || !call) return;
+      if (call.callerId !== userId && call.calleeId !== userId) return;
+      finalizeCall(callId, userId, String(payload.reason || 'ended'));
+    });
+
+    socket.on('disconnect', () => {
+      const userId = socket.data.userId;
+      if (!userId) return;
+
+      const wasOnline = store.isUserOnline(userId);
+      store.unregisterSocket(userId, socket.id);
+      const nowOnline = store.isUserOnline(userId);
+
+      if (wasOnline && !nowOnline) {
+        const activeCall = findCallForUser(userId);
+        if (activeCall) {
+          finalizeCall(activeCall.callId, userId, 'disconnected');
+        }
+        broadcastUsersList();
+      }
+    });
+  });
+}

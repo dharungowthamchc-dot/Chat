@@ -1,0 +1,20 @@
+{
+  "name": "whatsapp-socket-chatbot-backend",
+  "version": "1.0.0",
+  "description": "Node.js Express + Socket.IO backend for WhatsApp-style person-to-person chat and smart assistant bot",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.4"
+  }
+}
