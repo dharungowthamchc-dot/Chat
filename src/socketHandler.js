@@ -6,6 +6,28 @@ const ALLOWED_IMAGE_RE = /^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9
 const ALLOWED_AUDIO_RE =
   /^data:audio\/(webm|ogg|mp4|mpeg|wav|aac|x-m4a)(?:;codecs=[a-zA-Z0-9._-]+)?;base64,[A-Za-z0-9+/=]+$/;
 const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024; // 3 MB base64 cap
+const MAX_ENCRYPTED_CIPHERTEXT_BYTES = 5.5 * 1024 * 1024; // 5.5 MB ciphertext cap for encrypted media
+
+function validateEncryptedEnvelope(env) {
+  if (!env || typeof env !== 'object') return null;
+  const ciphertext = String(env.ciphertext || '');
+  const iv = String(env.iv || '');
+  const epk = env.epk;
+  const wrappedKeys = env.wrappedKeys;
+  if (!ciphertext || ciphertext.length > MAX_ENCRYPTED_CIPHERTEXT_BYTES || !iv || !epk || !wrappedKeys) {
+    throw new Error('Malformed end-to-end encrypted payload.');
+  }
+  return {
+    v: Number(env.v || 2),
+    alg: String(env.alg || 'ECDH-P256+HKDF-SHA256+AES-256-GCM+ECDSA-P256').slice(0, 80),
+    epk,
+    iv,
+    ciphertext,
+    wrappedKeys,
+    senderFingerprint: env.senderFingerprint ? String(env.senderFingerprint).slice(0, 128) : null,
+    sig: env.sig ? String(env.sig).slice(0, 512) : null,
+  };
+}
 
 function validateAttachment(attachment) {
   if (!attachment) return null;
@@ -81,9 +103,31 @@ export function registerSocketHandlers(io, store, options = {}) {
     return null;
   }
 
+  function clearCallTimer(call) {
+    if (call?.ringTimer) {
+      clearTimeout(call.ringTimer);
+      call.ringTimer = null;
+    }
+  }
+
+  function notifyCallPushIfHidden(targetUserId, payload) {
+    if (!pushService) return;
+    io.in(`user:${targetUserId}`)
+      .fetchSockets()
+      .then((peerSockets) => {
+        const hasVisibleClient = peerSockets.some((s) => s.data.visible !== false);
+        if (!hasVisibleClient) {
+          return pushService.sendToUser(targetUserId, payload);
+        }
+        return 0;
+      })
+      .catch(() => undefined);
+  }
+
   function finalizeCall(callId, endedBy, reason = 'ended') {
     const call = activeCalls.get(callId);
     if (!call) return;
+    clearCallTimer(call);
     activeCalls.delete(callId);
 
     const conversationId = getConversationId(call.callerId, call.calleeId);
@@ -92,6 +136,22 @@ export function registerSocketHandlers(io, store, options = {}) {
       endedBy,
       reason,
     });
+
+    if (!call.connectedAt) {
+      const caller = store.getUser(call.callerId);
+      const callLabel = call.callType === 'video' ? 'video call' : 'voice call';
+      notifyCallPushIfHidden(call.calleeId, {
+        title: reason === 'declined' ? 'Call declined' : `Missed ${callLabel}`,
+        body: caller?.displayName ? `From ${caller.displayName}` : 'WhatsChat call ended',
+        tag: `call:${callId}`,
+        peerId: call.callerId,
+        callerName: caller?.displayName || null,
+        callId,
+        callType: call.callType,
+        reason,
+        kind: 'call-ended',
+      });
+    }
 
     const isVideo = call.callType === 'video';
     const label = isVideo ? 'Video call' : 'Voice call';
@@ -219,7 +279,25 @@ export function registerSocketHandlers(io, store, options = {}) {
         broadcastUsersList();
 
         if (typeof callback === 'function') {
-          callback({ ok: true, user: store.getUser(user.id), contacts, sessionToken });
+          callback({
+            ok: true,
+            user: store.getUser(user.id),
+            contacts,
+            sessionToken,
+            e2eeKeyBackup: store.getUserE2eeBackup(user.id),
+          });
+        }
+
+        const pendingCall = findCallForUser(user.id);
+        if (pendingCall && pendingCall.status === 'ringing' && pendingCall.calleeId === user.id) {
+          const caller = store.getUser(pendingCall.callerId);
+          if (caller) {
+            socket.emit('call:incoming', {
+              callId: pendingCall.callId,
+              callType: pendingCall.callType,
+              fromUser: caller,
+            });
+          }
         }
       } catch (err) {
         if (typeof callback === 'function') {
@@ -242,13 +320,19 @@ export function registerSocketHandlers(io, store, options = {}) {
 
       try {
         const recipientId = String(payload.recipientId || '').trim();
-        const text = String(payload.text || '').trim();
-        const attachment = validateAttachment(payload.attachment);
+        const encryptedPayload = validateEncryptedEnvelope(payload.encryptedPayload);
+        const text = encryptedPayload ? '' : String(payload.text || '').trim();
+        const attachment = encryptedPayload ? null : validateAttachment(payload.attachment);
+        const allowedMsgTypes = ['text', 'image', 'audio'];
+        const requestedType = allowedMsgTypes.includes(payload.type) ? payload.type : 'text';
 
         if (!recipientId) {
           throw new Error('Recipient is required.');
         }
-        if (!text && !attachment) {
+        if (encryptedPayload && recipientId === BOT_USER_ID) {
+          throw new Error('WhatsBot AI cannot decrypt end-to-end encrypted messages.');
+        }
+        if (!encryptedPayload && !text && !attachment) {
           throw new Error('Message text or attachment is required.');
         }
 
@@ -256,9 +340,10 @@ export function registerSocketHandlers(io, store, options = {}) {
           senderId,
           recipientId,
           text,
-          type: attachment ? attachment.kind : 'text',
-          replyTo: payload.replyTo || null,
+          type: encryptedPayload ? requestedType : attachment ? attachment.kind : 'text',
+          replyTo: encryptedPayload ? null : payload.replyTo || null,
           attachment,
+          encrypted: encryptedPayload,
         });
 
         emitToParticipants(io, message.conversationId, 'message:new', message);
@@ -273,12 +358,22 @@ export function registerSocketHandlers(io, store, options = {}) {
             .then((peerSockets) => {
               const hasVisibleClient = peerSockets.some((s) => s.data.visible !== false);
               if (!hasVisibleClient) {
-                const body =
-                  message.attachment && !message.text
-                    ? message.type === 'audio'
-                      ? '🎤 Voice message'
-                      : '📷 Photo'
-                    : message.text;
+                let body;
+                if (message.encrypted) {
+                  body =
+                    message.type === 'audio'
+                      ? '🔒 Encrypted voice message'
+                      : message.type === 'image'
+                        ? '🔒 Encrypted photo'
+                        : '🔒 New encrypted message';
+                } else {
+                  body =
+                    message.attachment && !message.text
+                      ? message.type === 'audio'
+                        ? '🎤 Voice message'
+                        : '📷 Photo'
+                      : message.text;
+                }
                 return pushService.sendToUser(recipientId, {
                   title: message.senderName || 'New message',
                   body,
@@ -465,6 +560,23 @@ export function registerSocketHandlers(io, store, options = {}) {
       if (typeof callback === 'function') callback({ ok: true, user: updated });
     });
 
+    socket.on('user:set-e2ee-keys', (payload = {}, callback) => {
+      const userId = socket.data.userId;
+      if (!userId) {
+        if (typeof callback === 'function') callback({ ok: false, error: 'Not signed in' });
+        return;
+      }
+      try {
+        const updated = store.setUserE2eeKeys(userId, payload || {});
+        broadcastUsersList();
+        if (typeof callback === 'function') callback({ ok: true, user: updated });
+      } catch (err) {
+        if (typeof callback === 'function') {
+          callback({ ok: false, error: err.message || 'Could not save encryption keys.' });
+        }
+      }
+    });
+
     socket.on('call:invite', (payload = {}, callback) => {
       const callerId = socket.data.userId;
       const targetUserId = String(payload.targetUserId || '').trim();
@@ -489,9 +601,15 @@ export function registerSocketHandlers(io, store, options = {}) {
         if (typeof callback === 'function') callback({ ok: false, error: 'User not found' });
         return;
       }
-      if (!store.isUserOnline(targetUserId)) {
+      const isCalleeOnline = store.isUserOnline(targetUserId);
+      const calleePushSubs = pushService ? store.getPushSubscriptions(targetUserId) : [];
+      if (!isCalleeOnline && calleePushSubs.length === 0) {
         if (typeof callback === 'function') {
-          callback({ ok: false, reason: 'offline', error: `${callee.displayName} is currently offline.` });
+          callback({
+            ok: false,
+            reason: 'offline',
+            error: `${callee.displayName} is currently offline (enable notifications on their device to ring in the background).`,
+          });
         }
         return;
       }
@@ -504,6 +622,16 @@ export function registerSocketHandlers(io, store, options = {}) {
 
       const caller = store.getUser(callerId);
       const callId = crypto.randomUUID();
+      const ringTimer = setTimeout(() => {
+        const current = activeCalls.get(callId);
+        if (current && current.status === 'ringing') {
+          finalizeCall(callId, current.callerId, 'missed');
+        }
+      }, 45000);
+      if (typeof ringTimer.unref === 'function') {
+        ringTimer.unref();
+      }
+
       activeCalls.set(callId, {
         callId,
         callerId,
@@ -512,35 +640,30 @@ export function registerSocketHandlers(io, store, options = {}) {
         status: 'ringing',
         startedAt: Date.now(),
         connectedAt: null,
+        ringTimer,
       });
 
-      io.to(`user:${targetUserId}`).emit('call:incoming', {
-        callId,
-        callType,
-        fromUser: caller,
-      });
-
-      if (pushService) {
-        io.in(`user:${targetUserId}`)
-          .fetchSockets()
-          .then((peerSockets) => {
-            const hasVisibleClient = peerSockets.some((s) => s.data.visible !== false);
-            if (!hasVisibleClient) {
-              return pushService.sendToUser(targetUserId, {
-                title: `${caller?.displayName || 'Incoming'} (${callType === 'video' ? 'Video Call' : 'Voice Call'})`,
-                body: 'Tap to open WhatsChat and answer',
-                tag: `call:${callId}`,
-                peerId: callerId,
-                kind: 'call',
-              });
-            }
-            return 0;
-          })
-          .catch(() => undefined);
+      if (isCalleeOnline) {
+        io.to(`user:${targetUserId}`).emit('call:incoming', {
+          callId,
+          callType,
+          fromUser: caller,
+        });
       }
 
+      notifyCallPushIfHidden(targetUserId, {
+        title: `${caller?.displayName || 'Incoming'} (${callType === 'video' ? 'Video Call' : 'Voice Call'})`,
+        body: 'Incoming WhatsChat call — Answer or Decline',
+        tag: `call:${callId}`,
+        peerId: callerId,
+        callerName: caller?.displayName || 'Incoming Call',
+        callId,
+        callType,
+        kind: 'call',
+      });
+
       if (typeof callback === 'function') {
-        callback({ ok: true, callId, callee });
+        callback({ ok: true, callId, callee, ringingViaPush: !isCalleeOnline && calleePushSubs.length > 0 });
       }
     });
 
@@ -552,6 +675,7 @@ export function registerSocketHandlers(io, store, options = {}) {
         if (typeof callback === 'function') callback({ ok: false, error: 'Call is no longer active' });
         return;
       }
+      clearCallTimer(call);
       call.status = 'active';
       call.connectedAt = Date.now();
       io.to(`user:${call.callerId}`).emit('call:accepted', {
@@ -563,15 +687,21 @@ export function registerSocketHandlers(io, store, options = {}) {
     });
 
     socket.on('call:offer', (payload = {}) => {
-      relayCallSignal(socket, payload, 'call:offer', (p) => ({ sdp: p.sdp }));
+      relayCallSignal(socket, payload, 'call:offer', (p) =>
+        p.encryptedSignal ? { encryptedSignal: p.encryptedSignal } : { sdp: p.sdp }
+      );
     });
 
     socket.on('call:answer', (payload = {}) => {
-      relayCallSignal(socket, payload, 'call:answer', (p) => ({ sdp: p.sdp }));
+      relayCallSignal(socket, payload, 'call:answer', (p) =>
+        p.encryptedSignal ? { encryptedSignal: p.encryptedSignal } : { sdp: p.sdp }
+      );
     });
 
     socket.on('call:ice-candidate', (payload = {}) => {
-      relayCallSignal(socket, payload, 'call:ice-candidate', (p) => ({ candidate: p.candidate }));
+      relayCallSignal(socket, payload, 'call:ice-candidate', (p) =>
+        p.encryptedSignal ? { encryptedSignal: p.encryptedSignal } : { candidate: p.candidate }
+      );
     });
 
     socket.on('call:media-state', (payload = {}) => {
@@ -601,10 +731,28 @@ export function registerSocketHandlers(io, store, options = {}) {
       if (wasOnline && !nowOnline) {
         const activeCall = findCallForUser(userId);
         if (activeCall) {
-          finalizeCall(activeCall.callId, userId, 'disconnected');
+          const keepRingingViaPush =
+            activeCall.status === 'ringing' &&
+            activeCall.calleeId === userId &&
+            Boolean(pushService) &&
+            store.getPushSubscriptions(userId).length > 0;
+          if (!keepRingingViaPush) {
+            finalizeCall(activeCall.callId, userId, 'disconnected');
+          }
         }
         broadcastUsersList();
       }
     });
   });
+
+  function declineCall(callId, userId) {
+    const call = activeCalls.get(String(callId || ''));
+    if (!call || call.calleeId !== userId || call.status !== 'ringing') {
+      return false;
+    }
+    finalizeCall(call.callId, userId, 'declined');
+    return true;
+  }
+
+  return { declineCall };
 }

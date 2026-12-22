@@ -41,13 +41,16 @@ export function createChatApp(options = {}) {
       methods: ['GET', 'POST', 'DELETE'],
       credentials: true,
     },
-    maxHttpBufferSize: 4 * 1024 * 1024,
+    maxHttpBufferSize: 6 * 1024 * 1024,
   });
 
   const store = createChatStore(options.dataDir);
   const pushService = createPushService(store, { sendFn: options.pushSendFn });
   const challenges = createChallengeStore();
-  registerSocketHandlers(io, store, { botDelayMs: options.botDelayMs, pushService });
+  const { declineCall } = registerSocketHandlers(io, store, {
+    botDelayMs: options.botDelayMs,
+    pushService,
+  });
 
   function resolveRpId(req, requestedRpId) {
     const originHeader = req.get('origin');
@@ -124,6 +127,46 @@ export function createChatApp(options = {}) {
     res.json({ ok: true });
   });
 
+  app.post('/api/call/decline', (req, res) => {
+    const { callId, userId, sessionToken } = req.body || {};
+    const id = normalizeUserId(userId);
+    const tokenPayload = verifyAuthToken(sessionToken, store.getAuthSecret());
+    if (!tokenPayload || tokenPayload.purpose !== 'session' || tokenPayload.sub !== id) {
+      res.status(401).json({ ok: false, error: 'Valid session required.' });
+      return;
+    }
+    const declined = declineCall(callId, id);
+    res.json({ ok: declined });
+  });
+
+  app.post('/api/e2ee/keys', (req, res) => {
+    try {
+      const { userId, sessionToken, publicKey, encryptedBackup } = req.body || {};
+      const id = normalizeUserId(userId);
+      const tokenPayload = verifyAuthToken(sessionToken, store.getAuthSecret());
+      if (!tokenPayload || tokenPayload.purpose !== 'session' || tokenPayload.sub !== id) {
+        res.status(401).json({ ok: false, error: 'Valid session required.' });
+        return;
+      }
+      const user = store.setUserE2eeKeys(id, { publicKey, encryptedBackup });
+      io.emit('users:updated', store.listContactsForUser(null));
+      res.json({ ok: true, user });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || 'Could not update encryption keys.' });
+    }
+  });
+
+  app.post('/api/e2ee/backup', (req, res) => {
+    const { userId, sessionToken } = req.body || {};
+    const id = normalizeUserId(userId);
+    const tokenPayload = verifyAuthToken(sessionToken, store.getAuthSecret());
+    if (!tokenPayload || tokenPayload.purpose !== 'session' || tokenPayload.sub !== id) {
+      res.status(401).json({ ok: false, error: 'Valid session required.' });
+      return;
+    }
+    res.json({ ok: true, backup: store.getUserE2eeBackup(id) });
+  });
+
   app.get('/api/users', (req, res) => {
     const currentUserId = req.query.currentUserId ? String(req.query.currentUserId) : null;
     res.json({
@@ -155,6 +198,7 @@ export function createChatApp(options = {}) {
         user,
         sessionToken,
         contacts: store.listContactsForUser(user.id),
+        e2eeKeyBackup: store.getUserE2eeBackup(user.id),
       });
     } catch (err) {
       res.status(err.code === 'BIOMETRIC_REQUIRED' ? 403 : 400).json({

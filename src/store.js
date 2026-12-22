@@ -418,6 +418,67 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     return serializeUser(existing);
   }
 
+  function sanitizeE2eePublicKey(pub) {
+    if (!pub || typeof pub !== 'object') return null;
+    if (!pub.encJwk || !pub.signJwk || !pub.fingerprint) return null;
+    const retiredSignKeys = Array.isArray(pub.retiredSignKeys)
+      ? pub.retiredSignKeys
+          .filter((item) => item && item.fingerprint && item.signJwk)
+          .slice(0, 10)
+          .map((item) => ({
+            fingerprint: String(item.fingerprint).slice(0, 128),
+            signJwk: item.signJwk,
+          }))
+      : [];
+    return {
+      v: Number(pub.v || 2),
+      alg: String(pub.alg || 'ECDH-P256+ECDSA-P256').slice(0, 64),
+      encJwk: pub.encJwk,
+      signJwk: pub.signJwk,
+      fingerprint: String(pub.fingerprint).slice(0, 128),
+      retiredSignKeys,
+      updatedAt: String(pub.updatedAt || new Date().toISOString()),
+    };
+  }
+
+  function sanitizeE2eeBackup(backup) {
+    if (!backup || typeof backup !== 'object') return null;
+    if (!backup.ciphertext || !backup.iv || !backup.salt) return null;
+    return {
+      v: Number(backup.v || 2),
+      kdf: String(backup.kdf || 'PBKDF2-SHA-256').slice(0, 32),
+      iterations: Math.max(100000, Math.min(2000000, Number(backup.iterations || 310000))),
+      salt: String(backup.salt).slice(0, 256),
+      iv: String(backup.iv).slice(0, 256),
+      ciphertext: String(backup.ciphertext).slice(0, 32768),
+      fingerprint: backup.fingerprint ? String(backup.fingerprint).slice(0, 128) : null,
+      updatedAt: String(backup.updatedAt || new Date().toISOString()),
+    };
+  }
+
+  function setUserE2eeKeys(userId, { publicKey, encryptedBackup } = {}) {
+    const id = normalizeUserId(userId);
+    const user = state.users[id];
+    if (!user || user.isBot) {
+      throw new Error('User not found.');
+    }
+    const cleanPub = sanitizeE2eePublicKey(publicKey);
+    if (!cleanPub) {
+      throw new Error('Valid E2EE public key bundle is required.');
+    }
+    user.e2eePublicKey = cleanPub;
+    if (encryptedBackup !== undefined) {
+      user.e2eeKeyBackup = encryptedBackup ? sanitizeE2eeBackup(encryptedBackup) : null;
+    }
+    schedulePersist();
+    return serializeUser(user);
+  }
+
+  function getUserE2eeBackup(userId) {
+    const id = normalizeUserId(userId);
+    return state.users[id]?.e2eeKeyBackup || null;
+  }
+
   function serializeUser(user) {
     const creds = Array.isArray(user.webauthnCredentials) ? user.webauthnCredentials : [];
     return {
@@ -433,6 +494,8 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
       hasBiometric: creds.length > 0,
       biometricCount: creds.length,
       requireBiometric: Boolean(user.requireBiometric),
+      e2eePublicKey: user.e2eePublicKey || null,
+      hasE2eeBackup: Boolean(user.e2eeKeyBackup?.ciphertext),
       lastSeen: user.lastSeen,
       createdAt: user.createdAt,
     };
@@ -506,6 +569,7 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     type = 'text',
     replyTo = null,
     attachment = null,
+    encrypted = null,
     isBotReply = false,
     conversationId: explicitConversationId = null,
   }) {
@@ -517,6 +581,7 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
 
     const conversationId = explicitConversationId || getConversationId(senderId, recipientId);
     const recipientOnline = isUserOnline(recipientId);
+    const isEncrypted = Boolean(encrypted);
 
     const message = {
       id: crypto.randomUUID(),
@@ -524,17 +589,20 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
       senderId,
       senderName: isBotReply ? 'WhatsBot AI' : sender.displayName,
       recipientId,
-      text: String(text || '').trim().slice(0, 4000),
+      text: isEncrypted ? '' : String(text || '').trim().slice(0, 4000),
       type,
-      replyTo: replyTo
-        ? {
-            id: String(replyTo.id),
-            senderId: String(replyTo.senderId),
-            senderName: String(replyTo.senderName),
-            text: String(replyTo.text || '').slice(0, 140),
-          }
-        : null,
-      attachment: attachment || null,
+      replyTo: isEncrypted
+        ? null
+        : replyTo
+          ? {
+              id: String(replyTo.id),
+              senderId: String(replyTo.senderId),
+              senderName: String(replyTo.senderName),
+              text: String(replyTo.text || '').slice(0, 140),
+            }
+          : null,
+      attachment: isEncrypted ? null : attachment || null,
+      encrypted: isEncrypted ? encrypted : null,
       reactions: [],
       status: isBotReply || recipientId === BOT_USER_ID ? 'read' : recipientOnline ? 'delivered' : 'sent',
       isBotReply,
@@ -625,6 +693,7 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     msg.deletedForEveryone = true;
     msg.text = 'This message was deleted';
     msg.attachment = null;
+    msg.encrypted = null;
     msg.reactions = [];
     schedulePersist();
     return msg;
@@ -728,6 +797,8 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     getAuthSecret,
     getRawUser,
     updateUserProfile,
+    setUserE2eeKeys,
+    getUserE2eeBackup,
     registerSocket,
     unregisterSocket,
     getUser,

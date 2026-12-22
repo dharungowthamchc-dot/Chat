@@ -612,3 +612,295 @@ test('Web Push subscription, background message trigger, and stale endpoint prun
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('WhatsApp-style background call via Web Push, reconnect incoming delivery, and background decline', async () => {
+  const dataDir = createTempDir();
+  const delivered = [];
+  const { server, io } = createChatApp({
+    dataDir,
+    corsOrigin: '*',
+    pushSendFn: async (sub, payload) => {
+      delivered.push({ endpoint: sub.endpoint, payload: JSON.parse(payload) });
+    },
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let aliceClient;
+  let bobClient;
+  let bobReconnected;
+  try {
+    const aliceConn = await loginSocket(baseUrl, {
+      username: 'alice',
+      displayName: 'Alice',
+      password: 'password1',
+    });
+    const bobConn = await loginSocket(baseUrl, {
+      username: 'bob',
+      displayName: 'Bob',
+      password: 'password2',
+    });
+    aliceClient = aliceConn.client;
+    bobClient = bobConn.client;
+
+    const subRes = await fetch(`${baseUrl}/api/push/subscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: 'bob',
+        sessionToken: bobConn.auth.sessionToken,
+        subscription: {
+          endpoint: 'https://push.example/bob-phone',
+          keys: { p256dh: 'test-p256dh', auth: 'test-auth' },
+        },
+      }),
+    }).then((r) => r.json());
+    assert.equal(subRes.ok, true);
+
+    // Bob's browser tab closes / goes offline while keeping Web Push active
+    bobClient.disconnect();
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Alice invites offline push-subscribed Bob
+    const inviteRes = await new Promise((resolve) => {
+      aliceClient.emit('call:invite', { targetUserId: 'bob', callType: 'video' }, resolve);
+    });
+    assert.equal(inviteRes.ok, true);
+    assert.equal(inviteRes.ringingViaPush, true);
+    assert.ok(inviteRes.callId);
+
+    await new Promise((r) => setTimeout(r, 50));
+    const callPush = delivered.find(
+      (d) => d.payload.kind === 'call' && d.payload.callId === inviteRes.callId
+    );
+    assert.ok(callPush);
+    assert.equal(callPush.payload.peerId, 'alice');
+    assert.equal(callPush.payload.callType, 'video');
+
+    // Bob taps notification, opens socket, and re-authenticates -> immediately receives call:incoming
+    const incomingPromise = new Promise((resolve) => {
+      bobReconnected = createClient(baseUrl, { transports: ['websocket'], forceNew: true });
+      bobReconnected.on('call:incoming', resolve);
+      bobReconnected.on('connect', () => {
+        bobReconnected.emit(
+          'auth:login',
+          { username: 'bob', sessionToken: bobConn.auth.sessionToken },
+          () => undefined
+        );
+      });
+    });
+
+    const incoming = await incomingPromise;
+    assert.equal(incoming.callId, inviteRes.callId);
+    assert.equal(incoming.fromUser.id, 'alice');
+
+    const acceptedPromise = new Promise((resolve) => {
+      aliceClient.once('call:accepted', resolve);
+    });
+    const acceptAck = await new Promise((resolve) => {
+      bobReconnected.emit('call:accept', { callId: inviteRes.callId }, resolve);
+    });
+    assert.equal(acceptAck.ok, true);
+    const accepted = await acceptedPromise;
+    assert.equal(accepted.callId, inviteRes.callId);
+
+    // End call cleanly, then disconnect Bob to test background REST decline from SW
+    const ended1Promise = new Promise((resolve) => aliceClient.once('call:ended', resolve));
+    aliceClient.emit('call:end', { callId: inviteRes.callId, reason: 'ended' });
+    await ended1Promise;
+
+    bobReconnected.disconnect();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const invite2Res = await new Promise((resolve) => {
+      aliceClient.emit('call:invite', { targetUserId: 'bob', callType: 'audio' }, resolve);
+    });
+    assert.equal(invite2Res.ok, true);
+
+    const declinedPromise = new Promise((resolve) => {
+      aliceClient.once('call:ended', resolve);
+    });
+    const declineRes = await fetch(`${baseUrl}/api/call/decline`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        callId: invite2Res.callId,
+        userId: 'bob',
+        sessionToken: bobConn.auth.sessionToken,
+      }),
+    }).then((r) => r.json());
+    assert.equal(declineRes.ok, true);
+
+    const declinedEvent = await declinedPromise;
+    assert.equal(declinedEvent.callId, invite2Res.callId);
+    assert.equal(declinedEvent.reason, 'declined');
+    assert.equal(declinedEvent.endedBy, 'bob');
+  } finally {
+    aliceClient?.disconnect();
+    bobClient?.disconnect();
+    bobReconnected?.disconnect();
+    await new Promise((resolve) => io.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('E2EE public key exchange, zero-plaintext persistence, push privacy masking, and encrypted call signal relay', async () => {
+  const dataDir = createTempDir();
+  const delivered = [];
+  const { server, io, store } = createChatApp({
+    dataDir,
+    corsOrigin: '*',
+    pushSendFn: async (sub, payload) => {
+      delivered.push({ endpoint: sub.endpoint, payload: JSON.parse(payload) });
+    },
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let aliceClient;
+  let bobClient;
+  try {
+    const aliceConn = await loginSocket(baseUrl, {
+      username: 'alice',
+      displayName: 'Alice',
+      password: 'password1',
+    });
+    const bobConn = await loginSocket(baseUrl, {
+      username: 'bob',
+      displayName: 'Bob',
+      password: 'password2',
+    });
+    aliceClient = aliceConn.client;
+    bobClient = bobConn.client;
+
+    const fakePub = {
+      v: 2,
+      alg: 'ECDH-P256+ECDSA-P256',
+      encJwk: { kty: 'EC', crv: 'P-256', x: 'aliceX', y: 'aliceY' },
+      signJwk: { kty: 'EC', crv: 'P-256', x: 'aliceSX', y: 'aliceSY' },
+      fingerprint: 'AABBCCDD11223344',
+    };
+    const fakeBackup = {
+      v: 2,
+      kdf: 'PBKDF2-SHA-256',
+      iterations: 310000,
+      salt: 'c2FsdA==',
+      iv: 'aXY=',
+      ciphertext: 'Y2lwaGVydGV4dA==',
+      fingerprint: 'AABBCCDD11223344',
+    };
+
+    const keyAck = await new Promise((resolve) => {
+      aliceClient.emit(
+        'user:set-e2ee-keys',
+        { publicKey: fakePub, encryptedBackup: fakeBackup },
+        resolve
+      );
+    });
+    assert.equal(keyAck.ok, true);
+    assert.equal(keyAck.user.e2eePublicKey.fingerprint, 'AABBCCDD11223344');
+    assert.equal(keyAck.user.hasE2eeBackup, true);
+
+    // Owner can retrieve encrypted backup with valid sessionToken; other user is rejected
+    const unauthorizedRes = await fetch(`${baseUrl}/api/e2ee/backup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 'alice', sessionToken: bobConn.auth.sessionToken }),
+    });
+    assert.equal(unauthorizedRes.status, 401);
+
+    const ownerBackupRes = await fetch(`${baseUrl}/api/e2ee/backup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 'alice', sessionToken: aliceConn.auth.sessionToken }),
+    }).then((r) => r.json());
+    assert.equal(ownerBackupRes.ok, true);
+    assert.equal(ownerBackupRes.backup.ciphertext, fakeBackup.ciphertext);
+
+    // Subscribe Bob for Web Push & mark hidden so push triggers without leaking plaintext
+    await fetch(`${baseUrl}/api/push/subscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: 'bob',
+        sessionToken: bobConn.auth.sessionToken,
+        subscription: {
+          endpoint: 'https://push.example/bob-e2ee',
+          keys: { p256dh: 'p256', auth: 'auth' },
+        },
+      }),
+    });
+    bobClient.emit('user:visibility', { visible: false });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Send E2EE envelope (server receives zero plaintext)
+    const msgAck = await new Promise((resolve) => {
+      aliceClient.emit(
+        'message:send',
+        {
+          recipientId: 'bob',
+          type: 'text',
+          encryptedPayload: {
+            v: 2,
+            alg: 'ECDH-P256+HKDF-SHA256+AES-256-GCM+ECDSA-P256',
+            epk: { kty: 'EC', crv: 'P-256', x: 'epkX', y: 'epkY' },
+            iv: 'MTIzNDU2Nzg5MDEy',
+            ciphertext: 'b3BhcXVlLWNpcGhlcnRleHQ=',
+            wrappedKeys: { alice: { iv: 'aQ==', ct: 'Yw==' }, bob: { iv: 'aQ==', ct: 'Yw==' } },
+            senderFingerprint: 'AABBCCDD11223344',
+            sig: 'c2ln',
+          },
+        },
+        resolve
+      );
+    });
+    assert.equal(msgAck.ok, true);
+    assert.equal(msgAck.message.text, '');
+    assert.equal(msgAck.message.attachment, null);
+    assert.equal(msgAck.message.encrypted.ciphertext, 'b3BhcXVlLWNpcGhlcnRleHQ=');
+
+    await new Promise((r) => setTimeout(r, 60));
+    const pushItem = delivered.find((d) => d.payload.kind === 'message');
+    assert.ok(pushItem);
+    assert.equal(pushItem.payload.body, '🔒 New encrypted message');
+
+    // Stored messages on disk contain zero plaintext
+    const storedMsgs = store.getMessages('alice', 'bob');
+    assert.equal(storedMsgs.length, 1);
+    assert.equal(storedMsgs[0].text, '');
+    assert.ok(storedMsgs[0].encrypted.sig);
+
+    // Encrypted call signal passthrough
+    const callInvite = await new Promise((resolve) => {
+      aliceClient.emit('call:invite', { targetUserId: 'bob', callType: 'video' }, resolve);
+    });
+    assert.equal(callInvite.ok, true);
+
+    const encryptedOfferPromise = new Promise((resolve) => bobClient.once('call:offer', resolve));
+    aliceClient.emit('call:offer', {
+      callId: callInvite.callId,
+      encryptedSignal: {
+        v: 2,
+        alg: 'ECDH-P256+HKDF-SHA256+AES-256-GCM+ECDSA-P256',
+        epk: { kty: 'EC' },
+        iv: 'aXY=',
+        ciphertext: 'c2RwLWNpcGhlcnRleHQ=',
+        wrappedKeys: {},
+      },
+    });
+    const relayedOffer = await encryptedOfferPromise;
+    assert.equal(relayedOffer.encryptedSignal.ciphertext, 'c2RwLWNpcGhlcnRleHQ=');
+    assert.equal(relayedOffer.sdp, undefined);
+  } finally {
+    aliceClient?.disconnect();
+    bobClient?.disconnect();
+    await new Promise((resolve) => io.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
