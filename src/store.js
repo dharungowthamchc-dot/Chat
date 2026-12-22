@@ -129,6 +129,8 @@ function createSeedState() {
     },
     messages: [],
     notes: {},
+    pushSubscriptions: {},
+    vapidKeys: null,
     authSecret: crypto.randomBytes(32).toString('hex'),
   };
 }
@@ -152,6 +154,11 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
           users: { ...seed.users, ...(parsed.users || {}) },
           messages: Array.isArray(parsed.messages) ? parsed.messages : [],
           notes: parsed.notes && typeof parsed.notes === 'object' ? parsed.notes : {},
+          pushSubscriptions:
+            parsed.pushSubscriptions && typeof parsed.pushSubscriptions === 'object'
+              ? parsed.pushSubscriptions
+              : {},
+          vapidKeys: parsed.vapidKeys || null,
           authSecret: parsed.authSecret || seed.authSecret,
         };
       }
@@ -643,6 +650,57 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     schedulePersist();
   }
 
+  function getOrCreateVapidKeys(generatorFn) {
+    if (state.vapidKeys?.publicKey && state.vapidKeys?.privateKey) {
+      return state.vapidKeys;
+    }
+    state.vapidKeys = generatorFn();
+    schedulePersist();
+    return state.vapidKeys;
+  }
+
+  function savePushSubscription(userId, subscription) {
+    const id = normalizeUserId(userId);
+    if (!id || !subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+      throw new Error('Invalid push subscription payload.');
+    }
+    if (!state.pushSubscriptions[id]) {
+      state.pushSubscriptions[id] = [];
+    }
+    const cleanSub = {
+      endpoint: String(subscription.endpoint),
+      keys: {
+        p256dh: String(subscription.keys.p256dh),
+        auth: String(subscription.keys.auth),
+      },
+      expirationTime: subscription.expirationTime ?? null,
+    };
+    const idx = state.pushSubscriptions[id].findIndex((s) => s.endpoint === cleanSub.endpoint);
+    if (idx >= 0) {
+      state.pushSubscriptions[id][idx] = cleanSub;
+    } else {
+      state.pushSubscriptions[id].push(cleanSub);
+    }
+    schedulePersist();
+    return state.pushSubscriptions[id].length;
+  }
+
+  function removePushSubscription(userId, endpoint) {
+    const id = normalizeUserId(userId);
+    if (!id || !Array.isArray(state.pushSubscriptions[id])) return;
+    if (!endpoint) {
+      state.pushSubscriptions[id] = [];
+    } else {
+      state.pushSubscriptions[id] = state.pushSubscriptions[id].filter((s) => s.endpoint !== endpoint);
+    }
+    schedulePersist();
+  }
+
+  function getPushSubscriptions(userId) {
+    const id = normalizeUserId(userId);
+    return Array.isArray(state.pushSubscriptions[id]) ? state.pushSubscriptions[id] : [];
+  }
+
   function getStats() {
     let onlineUsers = 0;
     let totalSockets = 0;
@@ -684,6 +742,10 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     addUserNote,
     getUserNotes,
     clearUserNotes,
+    getOrCreateVapidKeys,
+    savePushSubscription,
+    removePushSubscription,
+    getPushSubscriptions,
     getStats,
     isUserOnline,
     persistNow,

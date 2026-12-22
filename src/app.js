@@ -8,6 +8,7 @@ import cors from 'cors';
 import { Server } from 'socket.io';
 import { createChatStore, normalizeUserId } from './store.js';
 import { registerSocketHandlers } from './socketHandler.js';
+import { createPushService } from './pushService.js';
 import {
   createChallengeStore,
   signAuthToken,
@@ -44,8 +45,9 @@ export function createChatApp(options = {}) {
   });
 
   const store = createChatStore(options.dataDir);
+  const pushService = createPushService(store, { sendFn: options.pushSendFn });
   const challenges = createChallengeStore();
-  registerSocketHandlers(io, store, { botDelayMs: options.botDelayMs });
+  registerSocketHandlers(io, store, { botDelayMs: options.botDelayMs, pushService });
 
   function resolveRpId(req, requestedRpId) {
     const originHeader = req.get('origin');
@@ -88,6 +90,38 @@ export function createChatApp(options = {}) {
     res.setHeader('Content-Type', 'application/x-x509-ca-cert');
     res.setHeader('Content-Disposition', 'attachment; filename="whatschat-ca.crt"');
     res.sendFile(caPath);
+  });
+
+  app.get('/api/push/vapid-public-key', (_req, res) => {
+    res.json({ ok: true, publicKey: pushService.getPublicKey() });
+  });
+
+  app.post('/api/push/subscribe', (req, res) => {
+    try {
+      const { userId, sessionToken, subscription } = req.body || {};
+      const id = normalizeUserId(userId);
+      const tokenPayload = verifyAuthToken(sessionToken, store.getAuthSecret());
+      if (!tokenPayload || tokenPayload.purpose !== 'session' || tokenPayload.sub !== id) {
+        res.status(401).json({ ok: false, error: 'Valid session required.' });
+        return;
+      }
+      const count = store.savePushSubscription(id, subscription);
+      res.json({ ok: true, count });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || 'Could not save push subscription.' });
+    }
+  });
+
+  app.post('/api/push/unsubscribe', (req, res) => {
+    const { userId, sessionToken, endpoint } = req.body || {};
+    const id = normalizeUserId(userId);
+    const tokenPayload = verifyAuthToken(sessionToken, store.getAuthSecret());
+    if (!tokenPayload || tokenPayload.purpose !== 'session' || tokenPayload.sub !== id) {
+      res.status(401).json({ ok: false, error: 'Valid session required.' });
+      return;
+    }
+    store.removePushSubscription(id, endpoint);
+    res.json({ ok: true });
   });
 
   app.get('/api/users', (req, res) => {

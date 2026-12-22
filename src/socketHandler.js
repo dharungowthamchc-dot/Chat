@@ -47,6 +47,7 @@ function emitToParticipants(io, conversationId, event, payload) {
  */
 export function registerSocketHandlers(io, store, options = {}) {
   const botDelayMs = typeof options.botDelayMs === 'number' ? options.botDelayMs : 450;
+  const pushService = options.pushService || null;
   /** @type {Map<string, { callId: string, callerId: string, calleeId: string, callType: 'video' | 'audio', status: 'ringing' | 'active', startedAt: number, connectedAt: number | null }>} */
   const activeCalls = new Map();
 
@@ -191,6 +192,7 @@ export function registerSocketHandlers(io, store, options = {}) {
         }
 
         socket.data.userId = user.id;
+        socket.data.visible = payload.visible !== false;
         socket.join(`user:${user.id}`);
         store.registerSocket(user.id, socket.id);
 
@@ -263,6 +265,31 @@ export function registerSocketHandlers(io, store, options = {}) {
 
         if (typeof callback === 'function') {
           callback({ ok: true, message });
+        }
+
+        if (pushService && recipientId !== senderId && recipientId !== BOT_USER_ID) {
+          io.in(`user:${recipientId}`)
+            .fetchSockets()
+            .then((peerSockets) => {
+              const hasVisibleClient = peerSockets.some((s) => s.data.visible !== false);
+              if (!hasVisibleClient) {
+                const body =
+                  message.attachment && !message.text
+                    ? message.type === 'audio'
+                      ? '🎤 Voice message'
+                      : '📷 Photo'
+                    : message.text;
+                return pushService.sendToUser(recipientId, {
+                  title: message.senderName || 'New message',
+                  body,
+                  tag: `msg:${message.conversationId}`,
+                  peerId: senderId,
+                  kind: 'message',
+                });
+              }
+              return 0;
+            })
+            .catch(() => undefined);
         }
 
         const isDirectBot = recipientId === BOT_USER_ID;
@@ -377,6 +404,11 @@ export function registerSocketHandlers(io, store, options = {}) {
       }
     });
 
+    socket.on('user:visibility', (payload = {}) => {
+      if (!socket.data.userId) return;
+      socket.data.visible = Boolean(payload.visible);
+    });
+
     socket.on('user:update-profile', (payload = {}, callback) => {
       const userId = socket.data.userId;
       if (!userId) {
@@ -487,6 +519,25 @@ export function registerSocketHandlers(io, store, options = {}) {
         callType,
         fromUser: caller,
       });
+
+      if (pushService) {
+        io.in(`user:${targetUserId}`)
+          .fetchSockets()
+          .then((peerSockets) => {
+            const hasVisibleClient = peerSockets.some((s) => s.data.visible !== false);
+            if (!hasVisibleClient) {
+              return pushService.sendToUser(targetUserId, {
+                title: `${caller?.displayName || 'Incoming'} (${callType === 'video' ? 'Video Call' : 'Voice Call'})`,
+                body: 'Tap to open WhatsChat and answer',
+                tag: `call:${callId}`,
+                peerId: callerId,
+                kind: 'call',
+              });
+            }
+            return 0;
+          })
+          .catch(() => undefined);
+      }
 
       if (typeof callback === 'function') {
         callback({ ok: true, callId, callee });

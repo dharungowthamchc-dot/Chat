@@ -539,3 +539,76 @@ test('Password enforcement, password change, and cryptographic WebAuthn biometri
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Web Push subscription, background message trigger, and stale endpoint pruning', async () => {
+  const dataDir = createTempDir();
+  const delivered = [];
+  const { server, io, store } = createChatApp({
+    dataDir,
+    corsOrigin: '*',
+    pushSendFn: async (sub, payload) => {
+      if (sub.endpoint.includes('expired')) {
+        const err = new Error('Gone');
+        err.statusCode = 410;
+        throw err;
+      }
+      delivered.push({ endpoint: sub.endpoint, payload: JSON.parse(payload) });
+    },
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let aliceClient;
+  let bobClient;
+  try {
+    const keyRes = await fetch(`${baseUrl}/api/push/vapid-public-key`).then((r) => r.json());
+    assert.equal(keyRes.ok, true);
+    assert.ok(keyRes.publicKey.length > 20);
+
+    const aliceConn = await loginSocket(baseUrl, { username: 'alice', displayName: 'Alice', password: 'password1' });
+    const bobConn = await loginSocket(baseUrl, { username: 'bob', displayName: 'Bob', password: 'password2' });
+    aliceClient = aliceConn.client;
+    bobClient = bobConn.client;
+
+    // Subscribe Bob with one valid endpoint and one expired endpoint
+    for (const endpoint of ['https://push.example/valid', 'https://push.example/expired']) {
+      const subRes = await fetch(`${baseUrl}/api/push/subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: 'bob',
+          sessionToken: bobConn.auth.sessionToken,
+          subscription: {
+            endpoint,
+            keys: { p256dh: 'test-p256dh', auth: 'test-auth' },
+          },
+        }),
+      }).then((r) => r.json());
+      assert.equal(subRes.ok, true);
+    }
+
+    // Bob minimizes tab -> visible = false
+    bobClient.emit('user:visibility', { visible: false });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Alice sends message -> triggers Web Push to Bob and prunes expired 410 endpoint
+    await new Promise((resolve) => {
+      aliceClient.emit('message:send', { recipientId: 'bob', text: 'Push ping!' }, resolve);
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].endpoint, 'https://push.example/valid');
+    assert.equal(delivered[0].payload.body, 'Push ping!');
+    assert.equal(delivered[0].payload.peerId, 'alice');
+    assert.equal(store.getPushSubscriptions('bob').length, 1);
+  } finally {
+    aliceClient?.disconnect();
+    bobClient?.disconnect();
+    await new Promise((resolve) => io.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
