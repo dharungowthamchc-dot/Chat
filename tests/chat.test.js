@@ -904,3 +904,95 @@ test('E2EE public key exchange, zero-plaintext persistence, push privacy masking
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Message cursor pagination (latest first, load older on scroll) and user list pagination', async () => {
+  const dataDir = createTempDir();
+  const { server, io } = createChatApp({ dataDir, corsOrigin: '*' });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let aliceClient;
+  try {
+    // Create 18 extra users so total contacts exceed the initial 15-contact page
+    for (let i = 1; i <= 18; i += 1) {
+      const idx = String(i).padStart(2, '0');
+      await fetch(`${baseUrl}/api/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: `user_${idx}`,
+          displayName: `User ${idx}`,
+          password: 'password1',
+        }),
+      });
+    }
+
+    const aliceConn = await loginSocket(baseUrl, {
+      username: 'alice',
+      displayName: 'Alice',
+      password: 'password1',
+    });
+    aliceClient = aliceConn.client;
+
+    // Initial auth:login returns first 15 contacts with hasMore = true
+    assert.equal(aliceConn.auth.contacts.length, 15);
+    assert.equal(aliceConn.auth.contactsHasMore, true);
+    assert.ok(aliceConn.auth.contactsTotal >= 20);
+
+    // Fetch next contact page via offset
+    const page2Users = await fetch(
+      `${baseUrl}/api/users?currentUserId=alice&offset=15&limit=15`
+    ).then((r) => r.json());
+    assert.ok(page2Users.users.length >= 5);
+    assert.equal(page2Users.hasMore, false);
+    const page1Ids = new Set(aliceConn.auth.contacts.map((u) => u.id));
+    for (const u of page2Users.users) {
+      assert.equal(page1Ids.has(u.id), false);
+    }
+
+    // Search server-side finds user beyond page 1
+    const searchRes = await fetch(
+      `${baseUrl}/api/users?currentUserId=alice&offset=0&limit=10&search=user_18`
+    ).then((r) => r.json());
+    assert.equal(searchRes.users.length, 1);
+    assert.equal(searchRes.users[0].id, 'user_18');
+
+    // Send 30 ordered messages and paginate backwards via beforeId
+    for (let i = 1; i <= 30; i += 1) {
+      await new Promise((resolve) => {
+        aliceClient.emit('message:send', { recipientId: 'bob', text: `Msg ${i}` }, resolve);
+      });
+    }
+
+    const latestPage = await fetch(`${baseUrl}/api/messages/alice/bob?limit=10`).then((r) =>
+      r.json()
+    );
+    assert.equal(latestPage.messages.length, 10);
+    assert.equal(latestPage.hasMore, true);
+    assert.equal(latestPage.totalCount, 30);
+    assert.equal(latestPage.messages[0].text, 'Msg 21');
+    assert.equal(latestPage.messages[9].text, 'Msg 30');
+
+    const prevPage1 = await fetch(
+      `${baseUrl}/api/messages/alice/bob?limit=10&beforeId=${encodeURIComponent(latestPage.oldestId)}`
+    ).then((r) => r.json());
+    assert.equal(prevPage1.messages.length, 10);
+    assert.equal(prevPage1.hasMore, true);
+    assert.equal(prevPage1.messages[0].text, 'Msg 11');
+    assert.equal(prevPage1.messages[9].text, 'Msg 20');
+
+    const prevPage2 = await fetch(
+      `${baseUrl}/api/messages/alice/bob?limit=10&beforeId=${encodeURIComponent(prevPage1.oldestId)}`
+    ).then((r) => r.json());
+    assert.equal(prevPage2.messages.length, 10);
+    assert.equal(prevPage2.hasMore, false);
+    assert.equal(prevPage2.messages[0].text, 'Msg 1');
+    assert.equal(prevPage2.messages[9].text, 'Msg 10');
+  } finally {
+    aliceClient?.disconnect();
+    await new Promise((resolve) => io.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

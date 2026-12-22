@@ -169,8 +169,27 @@ export function createChatApp(options = {}) {
 
   app.get('/api/users', (req, res) => {
     const currentUserId = req.query.currentUserId ? String(req.query.currentUserId) : null;
+    const hasPaging =
+      req.query.limit !== undefined ||
+      req.query.offset !== undefined ||
+      req.query.search !== undefined ||
+      req.query.filter !== undefined;
+    if (hasPaging) {
+      const page = store.listContactsPage(currentUserId, {
+        offset: req.query.offset,
+        limit: req.query.limit,
+        search: req.query.search,
+        filter: req.query.filter,
+      });
+      res.json(page);
+      return;
+    }
+    const users = store.listContactsForUser(currentUserId);
     res.json({
-      users: store.listContactsForUser(currentUserId),
+      users,
+      total: users.length,
+      hasMore: false,
+      nextOffset: users.length,
     });
   });
 
@@ -346,8 +365,22 @@ export function createChatApp(options = {}) {
 
   app.get('/api/messages/:userId/:peerId', (req, res) => {
     const { userId, peerId } = req.params;
+    const hasPaging = req.query.limit !== undefined || req.query.beforeId !== undefined;
+    if (hasPaging) {
+      const page = store.getMessagesPage(userId, peerId, {
+        limit: req.query.limit,
+        beforeId: req.query.beforeId ? String(req.query.beforeId) : null,
+      });
+      res.json(page);
+      return;
+    }
     const messages = store.getMessages(userId, peerId);
-    res.json({ messages });
+    res.json({
+      messages,
+      hasMore: false,
+      totalCount: messages.length,
+      oldestId: messages[0]?.id || null,
+    });
   });
 
   app.delete('/api/messages/:userId/:peerId', (req, res) => {

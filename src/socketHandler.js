@@ -110,18 +110,9 @@ export function registerSocketHandlers(io, store, options = {}) {
     }
   }
 
-  function notifyCallPushIfHidden(targetUserId, payload) {
+  function dispatchUserPush(targetUserId, payload) {
     if (!pushService) return;
-    io.in(`user:${targetUserId}`)
-      .fetchSockets()
-      .then((peerSockets) => {
-        const hasVisibleClient = peerSockets.some((s) => s.data.visible !== false);
-        if (!hasVisibleClient) {
-          return pushService.sendToUser(targetUserId, payload);
-        }
-        return 0;
-      })
-      .catch(() => undefined);
+    pushService.sendToUser(targetUserId, payload).catch(() => undefined);
   }
 
   function finalizeCall(callId, endedBy, reason = 'ended') {
@@ -140,7 +131,7 @@ export function registerSocketHandlers(io, store, options = {}) {
     if (!call.connectedAt) {
       const caller = store.getUser(call.callerId);
       const callLabel = call.callType === 'video' ? 'video call' : 'voice call';
-      notifyCallPushIfHidden(call.calleeId, {
+      dispatchUserPush(call.calleeId, {
         title: reason === 'declined' ? 'Call declined' : `Missed ${callLabel}`,
         body: caller?.displayName ? `From ${caller.displayName}` : 'WhatsChat call ended',
         tag: `call:${callId}`,
@@ -275,14 +266,16 @@ export function registerSocketHandlers(io, store, options = {}) {
           }
         }
 
-        const contacts = store.listContactsForUser(user.id);
+        const contactsPage = store.listContactsPage(user.id, { offset: 0, limit: 15 });
         broadcastUsersList();
 
         if (typeof callback === 'function') {
           callback({
             ok: true,
             user: store.getUser(user.id),
-            contacts,
+            contacts: contactsPage.users,
+            contactsHasMore: contactsPage.hasMore,
+            contactsTotal: contactsPage.total,
             sessionToken,
             e2eeKeyBackup: store.getUserE2eeBackup(user.id),
           });
@@ -353,38 +346,29 @@ export function registerSocketHandlers(io, store, options = {}) {
         }
 
         if (pushService && recipientId !== senderId && recipientId !== BOT_USER_ID) {
-          io.in(`user:${recipientId}`)
-            .fetchSockets()
-            .then((peerSockets) => {
-              const hasVisibleClient = peerSockets.some((s) => s.data.visible !== false);
-              if (!hasVisibleClient) {
-                let body;
-                if (message.encrypted) {
-                  body =
-                    message.type === 'audio'
-                      ? '🔒 Encrypted voice message'
-                      : message.type === 'image'
-                        ? '🔒 Encrypted photo'
-                        : '🔒 New encrypted message';
-                } else {
-                  body =
-                    message.attachment && !message.text
-                      ? message.type === 'audio'
-                        ? '🎤 Voice message'
-                        : '📷 Photo'
-                      : message.text;
-                }
-                return pushService.sendToUser(recipientId, {
-                  title: message.senderName || 'New message',
-                  body,
-                  tag: `msg:${message.conversationId}`,
-                  peerId: senderId,
-                  kind: 'message',
-                });
-              }
-              return 0;
-            })
-            .catch(() => undefined);
+          let body;
+          if (message.encrypted) {
+            body =
+              message.type === 'audio'
+                ? '🔒 Encrypted voice message'
+                : message.type === 'image'
+                  ? '🔒 Encrypted photo'
+                  : '🔒 New encrypted message';
+          } else {
+            body =
+              message.attachment && !message.text
+                ? message.type === 'audio'
+                  ? '🎤 Voice message'
+                  : '📷 Photo'
+                : message.text;
+          }
+          dispatchUserPush(recipientId, {
+            title: message.senderName || 'New message',
+            body,
+            tag: `msg:${message.conversationId}`,
+            peerId: senderId,
+            kind: 'message',
+          });
         }
 
         const isDirectBot = recipientId === BOT_USER_ID;
@@ -651,7 +635,7 @@ export function registerSocketHandlers(io, store, options = {}) {
         });
       }
 
-      notifyCallPushIfHidden(targetUserId, {
+      dispatchUserPush(targetUserId, {
         title: `${caller?.displayName || 'Incoming'} (${callType === 'video' ? 'Video Call' : 'Voice Call'})`,
         body: 'Incoming WhatsChat call — Answer or Decline',
         tag: `call:${callId}`,

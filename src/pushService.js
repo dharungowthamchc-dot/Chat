@@ -20,7 +20,9 @@ export function createPushService(store, options = {}) {
       : store.getOrCreateVapidKeys(() => webpush.generateVAPIDKeys());
 
   webpush.setVapidDetails(subject, keys.publicKey, keys.privateKey);
-  const deliver = options.sendFn || ((sub, body) => webpush.sendNotification(sub, body));
+  const deliver =
+    options.sendFn ||
+    ((sub, body, pushOptions) => webpush.sendNotification(sub, body, pushOptions));
 
   function getPublicKey() {
     return keys.publicKey;
@@ -31,12 +33,16 @@ export function createPushService(store, options = {}) {
     if (!subs || subs.length === 0) return 0;
 
     const encoded = JSON.stringify(payload);
+    const pushOptions = {
+      urgency: 'high',
+      TTL: payload?.kind === 'call' ? 60 : 86400,
+    };
     let sent = 0;
 
     await Promise.allSettled(
       subs.map(async (sub) => {
         try {
-          await deliver(sub, encoded);
+          await deliver(sub, encoded, pushOptions);
           sent += 1;
         } catch (err) {
           const status = err?.statusCode;

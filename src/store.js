@@ -615,6 +615,63 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     return message;
   }
 
+  function listContactsPage(
+    currentUserId,
+    { offset = 0, limit = 15, search = '', filter = 'all' } = {}
+  ) {
+    let items = listContactsForUser(currentUserId);
+    const cleanFilter = String(filter || 'all').toLowerCase();
+    if (cleanFilter === 'unread') {
+      items = items.filter((c) => c.unreadCount && c.unreadCount > 0);
+    } else if (cleanFilter === 'online') {
+      items = items.filter((c) => Boolean(c.online));
+    }
+    const q = String(search || '').trim().toLowerCase();
+    if (q) {
+      items = items.filter(
+        (c) =>
+          c.displayName.toLowerCase().includes(q) ||
+          c.username.toLowerCase().includes(q) ||
+          (c.lastMessage?.text || '').toLowerCase().includes(q)
+      );
+    }
+    const safeOffset = Math.max(0, Number(offset) || 0);
+    const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
+    const page = items.slice(safeOffset, safeOffset + safeLimit);
+    return {
+      users: page,
+      total: items.length,
+      hasMore: safeOffset + page.length < items.length,
+      nextOffset: safeOffset + page.length,
+    };
+  }
+
+  function getMessagesPage(userId, peerId, { limit = 25, beforeId = null } = {}) {
+    const all = getMessages(userId, peerId);
+    let endIdx = all.length;
+    if (beforeId) {
+      const foundIdx = all.findIndex((m) => m.id === beforeId);
+      if (foundIdx === -1) {
+        return {
+          messages: [],
+          hasMore: false,
+          totalCount: all.length,
+          oldestId: null,
+        };
+      }
+      endIdx = foundIdx;
+    }
+    const safeLimit = Math.max(1, Math.min(100, Number(limit) || 25));
+    const startIdx = Math.max(0, endIdx - safeLimit);
+    const page = all.slice(startIdx, endIdx);
+    return {
+      messages: page,
+      hasMore: startIdx > 0,
+      totalCount: all.length,
+      oldestId: page[0]?.id || null,
+    };
+  }
+
   function getMessages(userId, peerId) {
     const convId = getConversationId(userId, peerId);
     return state.messages.filter((m) => m.conversationId === convId);
@@ -803,8 +860,10 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     unregisterSocket,
     getUser,
     listContactsForUser,
+    listContactsPage,
     addMessage,
     getMessages,
+    getMessagesPage,
     clearConversation,
     markPendingDeliveredForUser,
     markConversationRead,
