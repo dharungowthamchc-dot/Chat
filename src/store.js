@@ -84,10 +84,10 @@ function createSeedState() {
     users: {
       [BOT_USER_ID]: {
         id: BOT_USER_ID,
-        username: BOT_USER_ID,
-        displayName: 'WhatsBot AI',
-        phone: 'Bot Assistant',
-        about: 'Smart Assistant • Always online (type "help")',
+        username: 'jarvis',
+        displayName: 'J.A.R.V.I.S.',
+        phone: 'AI Core • Online',
+        about: 'Just A Rather Very Intelligent System • AI & Voice (@jarvis)',
         avatarColor: '#00a884',
         isBot: true,
         lastSeen: now,
@@ -150,8 +150,9 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
       if (fs.existsSync(storePath)) {
         const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'));
         const seed = createSeedState();
+        const mergedUsers = { ...seed.users, ...(parsed.users || {}), [BOT_USER_ID]: seed.users[BOT_USER_ID] };
         return {
-          users: { ...seed.users, ...(parsed.users || {}) },
+          users: mergedUsers,
           messages: Array.isArray(parsed.messages) ? parsed.messages : [],
           notes: parsed.notes && typeof parsed.notes === 'object' ? parsed.notes : {},
           pushSubscriptions:
@@ -209,6 +210,15 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     return process.env.AUTH_SECRET || state.authSecret;
   }
 
+  function assertReservableUsername(id) {
+    if (!id) {
+      throw new Error('Username must contain letters or numbers.');
+    }
+    if (id === BOT_USER_ID || id === 'jarvis') {
+      throw new Error('That username is reserved for J.A.R.V.I.S.');
+    }
+  }
+
   function upsertUser({
     username,
     displayName,
@@ -219,12 +229,7 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     requireBiometric,
   }) {
     const id = normalizeUserId(username);
-    if (!id) {
-      throw new Error('Username must contain letters or numbers.');
-    }
-    if (id === BOT_USER_ID) {
-      throw new Error('That username is reserved for the assistant bot.');
-    }
+    assertReservableUsername(id);
 
     const now = new Date().toISOString();
     const existing = state.users[id];
@@ -268,12 +273,7 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
     biometricToken,
   }) {
     const id = normalizeUserId(username);
-    if (!id) {
-      throw new Error('Username must contain letters or numbers.');
-    }
-    if (id === BOT_USER_ID) {
-      throw new Error('That username is reserved for the assistant bot.');
-    }
+    assertReservableUsername(id);
 
     const secret = getAuthSecret();
     const existing = state.users[id];
@@ -323,12 +323,7 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
 
   function createUser({ username, displayName, phone, about, password }) {
     const id = normalizeUserId(username);
-    if (!id) {
-      throw new Error('Username must contain letters or numbers.');
-    }
-    if (id === BOT_USER_ID) {
-      throw new Error('That username is reserved for the assistant bot.');
-    }
+    assertReservableUsername(id);
     if (state.users[id]) {
       const err = new Error(`User "@${id}" already exists.`);
       err.code = 'USER_EXISTS';
@@ -587,7 +582,7 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
       id: crypto.randomUUID(),
       conversationId,
       senderId,
-      senderName: isBotReply ? 'WhatsBot AI' : sender.displayName,
+      senderName: isBotReply ? 'J.A.R.V.I.S.' : sender.displayName,
       recipientId,
       text: isEncrypted ? '' : String(text || '').trim().slice(0, 4000),
       type,

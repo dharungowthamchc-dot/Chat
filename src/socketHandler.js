@@ -70,6 +70,7 @@ function emitToParticipants(io, conversationId, event, payload) {
 export function registerSocketHandlers(io, store, options = {}) {
   const botDelayMs = typeof options.botDelayMs === 'number' ? options.botDelayMs : 450;
   const pushService = options.pushService || null;
+  const llmFetch = options.llmFetch || null;
   /** @type {Map<string, { callId: string, callerId: string, calleeId: string, callType: 'video' | 'audio', status: 'ringing' | 'active', startedAt: number, connectedAt: number | null }>} */
   const activeCalls = new Map();
 
@@ -187,9 +188,17 @@ export function registerSocketHandlers(io, store, options = {}) {
 
     emitToParticipants(io, conversationId, 'typing:update', typingPayload);
 
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
-        const replyText = generateBotReply({ text, attachment, senderId, senderName, store });
+        const replyText = await generateBotReply({
+          text,
+          attachment,
+          senderId,
+          senderName,
+          store,
+          conversationId,
+          llmFetch,
+        });
         const botMessage = store.addMessage({
           senderId: BOT_USER_ID,
           recipientId: isDirectBotChat ? senderId : recipientId,
@@ -217,7 +226,7 @@ export function registerSocketHandlers(io, store, options = {}) {
           ...typingPayload,
           isTyping: false,
         });
-        console.error('Bot reply failed:', err);
+        console.error('J.A.R.V.I.S. reply failed:', err);
       }
     }, botDelayMs);
   }
@@ -323,7 +332,7 @@ export function registerSocketHandlers(io, store, options = {}) {
           throw new Error('Recipient is required.');
         }
         if (encryptedPayload && recipientId === BOT_USER_ID) {
-          throw new Error('WhatsBot AI cannot decrypt end-to-end encrypted messages.');
+          throw new Error('J.A.R.V.I.S. AI requires readable prompt text.');
         }
         if (!encryptedPayload && !text && !attachment) {
           throw new Error('Message text or attachment is required.');
@@ -372,7 +381,7 @@ export function registerSocketHandlers(io, store, options = {}) {
         }
 
         const isDirectBot = recipientId === BOT_USER_ID;
-        const isInlineBotMention = /^@bot\b/i.test(text);
+        const isInlineBotMention = /^@(?:jarvis|bot)\b/i.test(text);
         if (isDirectBot || isInlineBotMention) {
           const sender = store.getUser(senderId);
           scheduleBotReply({
@@ -576,7 +585,7 @@ export function registerSocketHandlers(io, store, options = {}) {
       }
       if (targetUserId === BOT_USER_ID) {
         if (typeof callback === 'function') {
-          callback({ ok: false, error: 'WhatsBot AI supports text chat only.' });
+          callback({ ok: false, error: 'Use J.A.R.V.I.S. voice commands or text chat directly.' });
         }
         return;
       }

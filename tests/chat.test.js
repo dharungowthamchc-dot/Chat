@@ -996,3 +996,125 @@ test('Message cursor pagination (latest first, load older on scroll) and user li
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('J.A.R.V.I.S. AI identity, @jarvis inline trigger, REST ask endpoint, and Gemini LLM integration', async () => {
+  const dataDir = createTempDir();
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test-gemini-key';
+
+  const llmRequests = [];
+  const { server, io } = createChatApp({
+    dataDir,
+    corsOrigin: '*',
+    botDelayMs: 25,
+    llmFetch: async (url, init) => {
+      llmRequests.push({ url: String(url), body: JSON.parse(init.body) });
+      return {
+        ok: true,
+        async json() {
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: 'Systems online, Alice. Quantum bits use superposition cleanly.' }],
+                },
+              },
+            ],
+          };
+        },
+      };
+    },
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let aliceClient;
+  let bobClient;
+  try {
+    const statusRes = await fetch(`${baseUrl}/api/jarvis/status`).then((r) => r.json());
+    assert.equal(statusRes.ok, true);
+    assert.equal(statusRes.name, 'J.A.R.V.I.S.');
+    assert.equal(statusRes.handle, '@jarvis');
+    assert.equal(statusRes.llmConfigured, true);
+    assert.equal(statusRes.provider, 'gemini');
+
+    const aliceConn = await loginSocket(baseUrl, {
+      username: 'alice',
+      displayName: 'Alice',
+      password: 'password1',
+    });
+    const bobConn = await loginSocket(baseUrl, {
+      username: 'bob',
+      displayName: 'Bob',
+      password: 'password2',
+    });
+    aliceClient = aliceConn.client;
+    bobClient = bobConn.client;
+
+    const jarvisContact = aliceConn.auth.contacts.find((c) => c.isBot);
+    assert.ok(jarvisContact);
+    assert.equal(jarvisContact.displayName, 'J.A.R.V.I.S.');
+    assert.equal(jarvisContact.username, 'jarvis');
+
+    // Direct open-ended prompt routes through Gemini LLM and replies as J.A.R.V.I.S.
+    const directReplyPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('J.A.R.V.I.S. direct timeout')), 3000);
+      const handler = (msg) => {
+        if (msg.isBotReply && msg.conversationId.includes('whatsbot')) {
+          clearTimeout(timer);
+          aliceClient.off('message:new', handler);
+          resolve(msg);
+        }
+      };
+      aliceClient.on('message:new', handler);
+    });
+    aliceClient.emit('message:send', {
+      recipientId: BOT_USER_ID,
+      text: 'Explain qubits in one sentence',
+    });
+    const directReply = await directReplyPromise;
+    assert.equal(directReply.senderName, 'J.A.R.V.I.S.');
+    assert.match(directReply.text, /superposition cleanly/);
+    assert.equal(llmRequests.length, 1);
+    assert.match(llmRequests[0].url, /generativelanguage\.googleapis\.com/);
+
+    // Inline @jarvis command inside P2P chat delivers tool reply to both peers
+    const bobInlinePromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Inline @jarvis timeout')), 3000);
+      const handler = (msg) => {
+        if (msg.isBotReply && msg.conversationId === 'alice:bob') {
+          clearTimeout(timer);
+          bobClient.off('message:new', handler);
+          resolve(msg);
+        }
+      };
+      bobClient.on('message:new', handler);
+    });
+    aliceClient.emit('message:send', { recipientId: 'bob', text: '@jarvis 15 * 4' });
+    const inlineReply = await bobInlinePromise;
+    assert.equal(inlineReply.senderName, 'J.A.R.V.I.S.');
+    assert.match(inlineReply.text, /60/);
+
+    // REST /api/jarvis/ask endpoint responds synchronously
+    const askRes = await fetch(`${baseUrl}/api/jarvis/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 'alice', prompt: 'calc 9 + 1' }),
+    }).then((r) => r.json());
+    assert.equal(askRes.ok, true);
+    assert.match(askRes.reply, /10/);
+  } finally {
+    if (prevGeminiKey === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevGeminiKey;
+    }
+    aliceClient?.disconnect();
+    bobClient?.disconnect();
+    await new Promise((resolve) => io.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

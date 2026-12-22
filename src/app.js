@@ -9,6 +9,7 @@ import { Server } from 'socket.io';
 import { createChatStore, normalizeUserId } from './store.js';
 import { registerSocketHandlers } from './socketHandler.js';
 import { createPushService } from './pushService.js';
+import { generateBotReply, getJarvisCapabilities } from './botService.js';
 import {
   createChallengeStore,
   signAuthToken,
@@ -50,6 +51,7 @@ export function createChatApp(options = {}) {
   const { declineCall } = registerSocketHandlers(io, store, {
     botDelayMs: options.botDelayMs,
     pushService,
+    llmFetch: options.llmFetch,
   });
 
   function resolveRpId(req, requestedRpId) {
@@ -93,6 +95,28 @@ export function createChatApp(options = {}) {
     res.setHeader('Content-Type', 'application/x-x509-ca-cert');
     res.setHeader('Content-Disposition', 'attachment; filename="whatschat-ca.crt"');
     res.sendFile(caPath);
+  });
+
+  app.get('/api/jarvis/status', (_req, res) => {
+    res.json({ ok: true, ...getJarvisCapabilities() });
+  });
+
+  app.post('/api/jarvis/ask', async (req, res) => {
+    try {
+      const { userId, prompt } = req.body || {};
+      const cleanId = normalizeUserId(userId || 'guest') || 'guest';
+      const user = store.getUser(cleanId);
+      const reply = await generateBotReply({
+        text: String(prompt || ''),
+        senderId: user ? user.id : 'alice',
+        senderName: user?.displayName || cleanId,
+        store,
+        llmFetch: options.llmFetch,
+      });
+      res.json({ ok: true, reply, ...getJarvisCapabilities() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || 'J.A.R.V.I.S. request failed.' });
+    }
   });
 
   app.get('/api/push/vapid-public-key', (_req, res) => {
