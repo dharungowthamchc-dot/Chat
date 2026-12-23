@@ -1,5 +1,7 @@
 const MAX_CACHE_ENTRIES = 400;
 const translationCache = new Map();
+const MAX_TTS_CACHE_ENTRIES = 150;
+const ttsCache = new Map();
 
 export const SUPPORTED_CALL_LANGUAGES = [
   { code: 'en-US', short: 'en', label: 'English' },
@@ -303,4 +305,61 @@ export async function translateSpokenAudio({
     unavailable: true,
     error: 'Cloud audio transcription key is not configured on backend.',
   };
+}
+
+/**
+ * Synthesizes natural spoken MP3 audio for translated call phrases across all supported languages.
+ */
+export async function synthesizeCallSpeech({
+  text,
+  lang = 'en',
+  fetchFn = globalThis.fetch,
+}) {
+  const cleanText = String(text || '').trim().slice(0, 200);
+  if (!cleanText) {
+    throw new Error('Text for speech synthesis is required.');
+  }
+  const tl = normalizeLangShortCode(lang);
+  const targetCode = tl === 'auto' ? 'en' : tl;
+  const cacheKey = `${targetCode}|${cleanText}`;
+  if (ttsCache.has(cacheKey)) {
+    const val = ttsCache.get(cacheKey);
+    ttsCache.delete(cacheKey);
+    ttsCache.set(cacheKey, val);
+    return val;
+  }
+  if (typeof fetchFn !== 'function') {
+    throw new Error('Speech synthesis transport unavailable.');
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(targetCode)}&q=${encodeURIComponent(cleanText)}`;
+    const res = await fetchFn(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    if (!res.ok) {
+      throw new Error(`TTS upstream returned ${res.status}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength === 0) {
+      throw new Error('Empty TTS audio response.');
+    }
+    const payload = {
+      ok: true,
+      mimeType: 'audio/mpeg',
+      lang: targetCode,
+      audioDataUrl: `data:audio/mpeg;base64,${buf.toString('base64')}`,
+    };
+    ttsCache.set(cacheKey, payload);
+    if (ttsCache.size > MAX_TTS_CACHE_ENTRIES) {
+      const oldest = ttsCache.keys().next().value;
+      if (oldest !== undefined) ttsCache.delete(oldest);
+    }
+    return payload;
+  } finally {
+    clearTimeout(timer);
+  }
 }

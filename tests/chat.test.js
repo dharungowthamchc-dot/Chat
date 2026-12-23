@@ -1485,6 +1485,12 @@ test('Live call translation API enforces auth, translates text, and relays call:
         }),
       };
     }
+    if (urlStr.includes('translate_tts')) {
+      return {
+        ok: true,
+        arrayBuffer: async () => Uint8Array.from([0x49, 0x44, 0x33, 0x03]).buffer,
+      };
+    }
     assert.match(urlStr, /translate\.googleapis\.com/);
     return {
       ok: true,
@@ -1560,6 +1566,27 @@ test('Live call translation API enforces auth, translates text, and relays call:
     assert.equal(audioTrRes.translatedText, 'நீங்கள் எப்படி இருக்கிறீர்கள்');
     assert.equal(audioTrRes.provider, 'gemini-audio');
     process.env.GEMINI_API_KEY = '';
+
+    // MP3 TTS endpoint requires auth and returns base64 audio/mpeg dataUrl for any language
+    const unauthTts = await fetch(`${baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'வணக்கம்', lang: 'ta-IN' }),
+    });
+    assert.equal(unauthTts.status, 401);
+
+    const ttsRes = await fetch(`${baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${aliceConn.auth.sessionToken}`,
+      },
+      body: JSON.stringify({ text: 'வணக்கம்', lang: 'ta-IN' }),
+    }).then((r) => r.json());
+    assert.equal(ttsRes.ok, true);
+    assert.equal(ttsRes.mimeType, 'audio/mpeg');
+    assert.equal(ttsRes.lang, 'ta');
+    assert.match(ttsRes.audioDataUrl, /^data:audio\/mpeg;base64,/);
 
     // Start an audio call and verify bidirectional call:translate-pref & call:caption relay
     const bobIncoming = waitForEvent(bobClient, 'call:incoming');

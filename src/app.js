@@ -11,7 +11,7 @@ import { createChatStore, normalizeUserId } from './store.js';
 import { registerSocketHandlers } from './socketHandler.js';
 import { createPushService } from './pushService.js';
 import { generateBotReply, getJarvisCapabilities } from './botService.js';
-import { translateCallText, translateSpokenAudio } from './translateService.js';
+import { synthesizeCallSpeech, translateCallText, translateSpokenAudio } from './translateService.js';
 import {
   createChallengeStore,
   signAuthToken,
@@ -318,6 +318,22 @@ export function createChatApp(options = {}) {
       res.json(result);
     } catch (err) {
       res.status(400).json({ ok: false, error: err.message || 'Audio translation failed.' });
+    }
+  });
+
+  app.post('/api/tts', rateLimit('tts', 120, 60_000), async (req, res) => {
+    const authedUserId = requireSessionUser(req, res);
+    if (!authedUserId) return;
+    try {
+      const { text, lang } = req.body || {};
+      const tts = await synthesizeCallSpeech({
+        text,
+        lang,
+        fetchFn: options.ttsFetch || options.translateFetch || globalThis.fetch,
+      });
+      res.json(tts);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || 'TTS synthesis failed.' });
     }
   });
 
