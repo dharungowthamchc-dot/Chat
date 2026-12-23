@@ -940,9 +940,12 @@ test('Message cursor pagination (latest first, load older on scroll) and user li
     assert.equal(aliceConn.auth.contactsHasMore, true);
     assert.ok(aliceConn.auth.contactsTotal >= 20);
 
-    // Fetch next contact page via offset
+    const authHeaders = { Authorization: `Bearer ${aliceConn.auth.sessionToken}` };
+
+    // Fetch next contact page via offset (authenticated)
     const page2Users = await fetch(
-      `${baseUrl}/api/users?currentUserId=alice&offset=15&limit=15`
+      `${baseUrl}/api/users?currentUserId=alice&offset=15&limit=15`,
+      { headers: authHeaders }
     ).then((r) => r.json());
     assert.ok(page2Users.users.length >= 5);
     assert.equal(page2Users.hasMore, false);
@@ -953,7 +956,8 @@ test('Message cursor pagination (latest first, load older on scroll) and user li
 
     // Search server-side finds user beyond page 1
     const searchRes = await fetch(
-      `${baseUrl}/api/users?currentUserId=alice&offset=0&limit=10&search=user_18`
+      `${baseUrl}/api/users?currentUserId=alice&offset=0&limit=10&search=user_18`,
+      { headers: authHeaders }
     ).then((r) => r.json());
     assert.equal(searchRes.users.length, 1);
     assert.equal(searchRes.users[0].id, 'user_18');
@@ -965,9 +969,9 @@ test('Message cursor pagination (latest first, load older on scroll) and user li
       });
     }
 
-    const latestPage = await fetch(`${baseUrl}/api/messages/alice/bob?limit=10`).then((r) =>
-      r.json()
-    );
+    const latestPage = await fetch(`${baseUrl}/api/messages/alice/bob?limit=10`, {
+      headers: authHeaders,
+    }).then((r) => r.json());
     assert.equal(latestPage.messages.length, 10);
     assert.equal(latestPage.hasMore, true);
     assert.equal(latestPage.totalCount, 30);
@@ -975,7 +979,8 @@ test('Message cursor pagination (latest first, load older on scroll) and user li
     assert.equal(latestPage.messages[9].text, 'Msg 30');
 
     const prevPage1 = await fetch(
-      `${baseUrl}/api/messages/alice/bob?limit=10&beforeId=${encodeURIComponent(latestPage.oldestId)}`
+      `${baseUrl}/api/messages/alice/bob?limit=10&beforeId=${encodeURIComponent(latestPage.oldestId)}`,
+      { headers: authHeaders }
     ).then((r) => r.json());
     assert.equal(prevPage1.messages.length, 10);
     assert.equal(prevPage1.hasMore, true);
@@ -983,7 +988,8 @@ test('Message cursor pagination (latest first, load older on scroll) and user li
     assert.equal(prevPage1.messages[9].text, 'Msg 20');
 
     const prevPage2 = await fetch(
-      `${baseUrl}/api/messages/alice/bob?limit=10&beforeId=${encodeURIComponent(prevPage1.oldestId)}`
+      `${baseUrl}/api/messages/alice/bob?limit=10&beforeId=${encodeURIComponent(prevPage1.oldestId)}`,
+      { headers: authHeaders }
     ).then((r) => r.json());
     assert.equal(prevPage2.messages.length, 10);
     assert.equal(prevPage2.hasMore, false);
@@ -1111,6 +1117,342 @@ test('J.A.R.V.I.S. AI identity, @jarvis inline trigger, REST ask endpoint, and G
     } else {
       process.env.GEMINI_API_KEY = prevGeminiKey;
     }
+    aliceClient?.disconnect();
+    bobClient?.disconnect();
+    await new Promise((resolve) => io.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Strict API session enforcement, E2EE plaintext blocking, TURN HMAC ICE config, and auth rate limiting', async () => {
+  const dataDir = createTempDir();
+  const { server, io } = createChatApp({
+    dataDir,
+    corsOrigin: '*',
+    authRateLimitMax: 3,
+    turnConfig: {
+      urls: 'turn:relay.example.com:3478?transport=udp',
+      secret: 'turn-shared-secret-key',
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let aliceClient;
+  let bobClient;
+  try {
+    const aliceConn = await loginSocket(baseUrl, {
+      username: 'alice',
+      displayName: 'Alice',
+      password: 'password1',
+    });
+    const bobConn = await loginSocket(baseUrl, {
+      username: 'bob',
+      displayName: 'Bob',
+      password: 'password2',
+    });
+    aliceClient = aliceConn.client;
+    bobClient = bobConn.client;
+
+    // 1. Unauthenticated private REST calls return 401; wrong user returns 403
+    const unauthMsg = await fetch(`${baseUrl}/api/messages/alice/bob`);
+    assert.equal(unauthMsg.status, 401);
+
+    const wrongUserMsg = await fetch(`${baseUrl}/api/messages/alice/bob`, {
+      headers: { Authorization: `Bearer ${bobConn.auth.sessionToken}` },
+    });
+    assert.equal(wrongUserMsg.status, 403);
+
+    const unauthDelete = await fetch(`${baseUrl}/api/messages/alice/bob`, { method: 'DELETE' });
+    assert.equal(unauthDelete.status, 401);
+
+    const unauthContacts = await fetch(`${baseUrl}/api/users?currentUserId=alice`);
+    assert.equal(unauthContacts.status, 401);
+
+    // 2. Authenticated TURN HMAC config endpoint generates temporary credentials
+    const iceUnauth = await fetch(`${baseUrl}/api/call/ice-config`);
+    assert.equal(iceUnauth.status, 401);
+
+    const iceRes = await fetch(`${baseUrl}/api/call/ice-config`, {
+      headers: { Authorization: `Bearer ${aliceConn.auth.sessionToken}` },
+    }).then((r) => r.json());
+    assert.equal(iceRes.ok, true);
+    assert.equal(iceRes.hasTurnRelay, true);
+    const turnEntry = iceRes.iceServers.find((s) => JSON.stringify(s.urls).includes('turn:'));
+    assert.ok(turnEntry);
+    assert.match(turnEntry.username, /^\d+:alice$/);
+    assert.ok(turnEntry.credential);
+
+    // 3. Once both peers publish E2EE public keys + signedPreKey, plaintext P2P send is rejected
+    const mkPub = (fp) => ({
+      v: 3,
+      alg: 'X3DH+ECDH-P256+ECDSA-P256',
+      encJwk: { kty: 'EC', crv: 'P-256', x: `x-${fp}`, y: `y-${fp}` },
+      signJwk: { kty: 'EC', crv: 'P-256', x: `sx-${fp}`, y: `sy-${fp}` },
+      fingerprint: fp,
+      signedPreKey: {
+        keyId: `spk-${fp}`,
+        encJwk: { kty: 'EC', crv: 'P-256', x: `px-${fp}`, y: `py-${fp}` },
+        sig: 'sig',
+      },
+    });
+    await new Promise((r) => aliceClient.emit('user:set-e2ee-keys', { publicKey: mkPub('ALICEFP') }, r));
+    await new Promise((r) => bobClient.emit('user:set-e2ee-keys', { publicKey: mkPub('BOBFP') }, r));
+
+    const plainBlocked = await new Promise((resolve) => {
+      aliceClient.emit('message:send', { recipientId: 'bob', text: 'unencrypted attempt' }, resolve);
+    });
+    assert.equal(plainBlocked.ok, false);
+    assert.match(plainBlocked.error, /Plaintext messages are blocked/i);
+
+    // v3 Ratchet envelope succeeds cleanly
+    const v3Ok = await new Promise((resolve) => {
+      aliceClient.emit(
+        'message:send',
+        {
+          recipientId: 'bob',
+          type: 'text',
+          encryptedPayload: {
+            v: 3,
+            alg: 'X3DH+DH-Ratchet+HKDF-SHA256+AES-256-GCM+ECDSA-P256',
+            dhPub: { kty: 'EC', crv: 'P-256', x: 'dhX', y: 'dhY' },
+            ekPub: { kty: 'EC', crv: 'P-256', x: 'ekX', y: 'ekY' },
+            spkId: 'spk-BOBFP',
+            n: 0,
+            pn: 0,
+            iv: 'aXY=',
+            ciphertext: 'Y2lwaGVydGV4dA==',
+            senderFingerprint: 'ALICEFP',
+            sig: 'c2ln',
+          },
+        },
+        resolve
+      );
+    });
+    assert.equal(v3Ok.ok, true);
+    assert.equal(v3Ok.message.encrypted.v, 3);
+
+    // 4. Rate limit kicks in after authRateLimitMax (3) calls to /api/auth/join
+    for (let i = 0; i < 3; i += 1) {
+      await fetch(`${baseUrl}/api/auth/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'alice', password: 'wrong' }),
+      });
+    }
+    const rateLimited = await fetch(`${baseUrl}/api/auth/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'alice', password: 'wrong' }),
+    });
+    assert.equal(rateLimited.status, 429);
+  } finally {
+    aliceClient?.disconnect();
+    bobClient?.disconnect();
+    await new Promise((resolve) => io.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Parallel multi-socket keeps call and messaging alive when primary socket disconnects', async () => {
+  const dataDir = createTempDir();
+  const { server, io, store } = createChatApp({ dataDir, corsOrigin: '*', botDelayMs: 20 });
+
+  await new Promise((resolve) => server.listen(0, resolve));
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}`;
+
+  let alicePrimary;
+  let aliceStandby;
+  let bobClient;
+
+  try {
+    const primaryConn = await loginSocket(url, {
+      username: 'alice',
+      displayName: 'Alice',
+      password: 'alice-secret',
+      clientInstanceId: 'tab-alice-1',
+    });
+    alicePrimary = primaryConn.client;
+    assert.ok(Array.isArray(primaryConn.auth.contacts));
+
+    const standbyConn = await loginSocket(url, {
+      username: 'alice',
+      sessionToken: primaryConn.auth.sessionToken,
+      clientInstanceId: 'tab-alice-1',
+      standby: true,
+    });
+    aliceStandby = standbyConn.client;
+    assert.equal(standbyConn.auth.contacts, undefined);
+    assert.equal(standbyConn.auth.e2eeKeyBackup, undefined);
+    assert.equal(store.isUserOnline('alice'), true);
+
+    const bobConn = await loginSocket(url, {
+      username: 'bob',
+      displayName: 'Bob',
+      password: 'bob-secret',
+    });
+    bobClient = bobConn.client;
+
+    // Bob calls Alice -> both parallel sockets get call:incoming; primary accepts -> standby gets same-tab sync-close
+    const primaryIncomingPromise = waitForEvent(alicePrimary, 'call:incoming');
+    const standbyIncomingPromise = waitForEvent(aliceStandby, 'call:incoming');
+    const inviteRes = await new Promise((resolve) => {
+      bobClient.emit('call:invite', { targetUserId: 'alice', callType: 'audio' }, resolve);
+    });
+    assert.equal(inviteRes.ok, true);
+    await primaryIncomingPromise;
+    await standbyIncomingPromise;
+
+    const syncClosePromise = waitForEvent(aliceStandby, 'call:sync-close');
+    const acceptRes = await new Promise((resolve) => {
+      alicePrimary.emit('call:accept', { callId: inviteRes.callId }, resolve);
+    });
+    assert.equal(acceptRes.ok, true);
+    const syncClose = await syncClosePromise;
+    assert.equal(syncClose.callId, inviteRes.callId);
+    assert.equal(syncClose.byClientInstanceId, 'tab-alice-1');
+
+    // Watch Bob for unexpected call:ended while dropping Alice's primary socket
+    let callEndedUnexpectedly = false;
+    bobClient.once('call:ended', () => {
+      callEndedUnexpectedly = true;
+    });
+
+    alicePrimary.disconnect();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(store.isUserOnline('alice'), true);
+    assert.equal(callEndedUnexpectedly, false);
+
+    // Messaging continues seamlessly over Alice's parallel standby socket
+    const standbyMsgPromise = waitForEvent(aliceStandby, 'message:new');
+    const bobSendAck = await new Promise((resolve) => {
+      bobClient.emit('message:send', { recipientId: 'alice', text: 'Failover intact' }, resolve);
+    });
+    assert.equal(bobSendAck.ok, true);
+    const standbyMsg = await standbyMsgPromise;
+    assert.equal(standbyMsg.text, 'Failover intact');
+
+    // Only when the last parallel socket disconnects should the active call end as disconnected
+    const finalCallEndedPromise = waitForEvent(bobClient, 'call:ended');
+    aliceStandby.disconnect();
+    const finalEnded = await finalCallEndedPromise;
+    assert.equal(finalEnded.callId, inviteRes.callId);
+    assert.equal(finalEnded.reason, 'disconnected');
+  } finally {
+    alicePrimary?.disconnect();
+    aliceStandby?.disconnect();
+    bobClient?.disconnect();
+    await new Promise((resolve) => io.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('All file formats (PDF, ZIP/binary, video) can be sent, received, and size-enforced', async () => {
+  const dataDir = createTempDir();
+  const { server, io } = createChatApp({ dataDir, corsOrigin: '*', botDelayMs: 20 });
+
+  await new Promise((resolve) => server.listen(0, resolve));
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}`;
+
+  let aliceClient;
+  let bobClient;
+
+  try {
+    aliceClient = (await loginSocket(url, { username: 'alice', displayName: 'Alice', password: 'alice-pass' })).client;
+    bobClient = (await loginSocket(url, { username: 'bob', displayName: 'Bob', password: 'bob-pass' })).client;
+
+    // 1. PDF document
+    const bobPdfPromise = waitForEvent(bobClient, 'message:new');
+    const pdfB64 = Buffer.from('%PDF-1.4 sample').toString('base64');
+    const pdfAck = await new Promise((resolve) => {
+      aliceClient.emit(
+        'message:send',
+        {
+          recipientId: 'bob',
+          attachment: {
+            name: 'invoice.pdf',
+            mimeType: 'application/pdf',
+            dataUrl: `data:application/pdf;base64,${pdfB64}`,
+            sizeBytes: 15,
+          },
+        },
+        resolve
+      );
+    });
+    assert.equal(pdfAck.ok, true);
+    const bobPdfMsg = await bobPdfPromise;
+    assert.equal(bobPdfMsg.type, 'file');
+    assert.equal(bobPdfMsg.attachment.kind, 'file');
+    assert.equal(bobPdfMsg.attachment.name, 'invoice.pdf');
+    assert.equal(bobPdfMsg.attachment.mimeType, 'application/pdf');
+    assert.equal(bobPdfMsg.attachment.sizeBytes, 15);
+
+    // 2. Binary/empty-MIME fallback (e.g. .apk / .zip / unknown binary normalized cleanly)
+    const bobBinPromise = waitForEvent(bobClient, 'message:new');
+    const binB64 = Buffer.from('PK\x03\x04zipdata').toString('base64');
+    const binAck = await new Promise((resolve) => {
+      aliceClient.emit(
+        'message:send',
+        {
+          recipientId: 'bob',
+          attachment: {
+            name: 'archive.zip',
+            mimeType: '',
+            dataUrl: `data:;base64,${binB64}`,
+          },
+        },
+        resolve
+      );
+    });
+    assert.equal(binAck.ok, true);
+    const bobBinMsg = await bobBinPromise;
+    assert.equal(bobBinMsg.type, 'file');
+    assert.equal(bobBinMsg.attachment.mimeType, 'application/octet-stream');
+
+    // 3. Video attachment
+    const bobVidPromise = waitForEvent(bobClient, 'message:new');
+    const vidAck = await new Promise((resolve) => {
+      aliceClient.emit(
+        'message:send',
+        {
+          recipientId: 'bob',
+          attachment: {
+            name: 'demo.mp4',
+            mimeType: 'video/mp4',
+            dataUrl: `data:video/mp4;base64,${Buffer.from('mp4bytes').toString('base64')}`,
+          },
+        },
+        resolve
+      );
+    });
+    assert.equal(vidAck.ok, true);
+    const bobVidMsg = await bobVidPromise;
+    assert.equal(bobVidMsg.type, 'video');
+    assert.equal(bobVidMsg.attachment.kind, 'video');
+
+    // 4. Reject attachments exceeding the encoded cap
+    const huge = 'A'.repeat(6 * 1024 * 1024 + 50);
+    const hugeAck = await new Promise((resolve) => {
+      aliceClient.emit(
+        'message:send',
+        {
+          recipientId: 'bob',
+          attachment: {
+            name: 'huge.bin',
+            dataUrl: `data:application/octet-stream;base64,${huge}`,
+          },
+        },
+        resolve
+      );
+    });
+    assert.equal(hugeAck.ok, false);
+  } finally {
     aliceClient?.disconnect();
     bobClient?.disconnect();
     await new Promise((resolve) => io.close(resolve));

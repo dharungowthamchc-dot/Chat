@@ -355,9 +355,12 @@ export async function generateBotReply({
   llmFetch = null,
 }) {
   const raw = String(text || '').trim();
-  if (!raw && attachment?.kind === 'audio') {
-    const secs = attachment.durationSeconds ? ` (${attachment.durationSeconds}s)` : '';
-    return `🎤 Voice note received${secs}, ${senderName}. Tap the J.A.R.V.I.S. Voice button (🎙) in the chat bar to speak commands directly with speech recognition!`;
+  if (!raw && attachment) {
+    if (attachment.kind === 'audio') {
+      const secs = attachment.durationSeconds ? ` (${attachment.durationSeconds}s)` : '';
+      return `🎤 Voice note received${secs}, ${senderName}. Tap the J.A.R.V.I.S. Voice button (🎙) in the chat bar to speak commands directly with speech recognition!`;
+    }
+    return `📎 Received "${attachment.name || 'attachment'}", ${senderName}. Ask me a question or include a caption with any file anytime!`;
   }
   const normalized = raw.replace(/^@(?:jarvis|bot)\b[:,\s]*/i, '').trim();
   const lower = normalized.toLowerCase();

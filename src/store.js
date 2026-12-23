@@ -425,12 +425,24 @@ export function createChatStore(dataDir = DEFAULT_DATA_DIR) {
             signJwk: item.signJwk,
           }))
       : [];
+    const signedPreKey =
+      pub.signedPreKey &&
+      typeof pub.signedPreKey === 'object' &&
+      pub.signedPreKey.encJwk &&
+      pub.signedPreKey.sig
+        ? {
+            keyId: String(pub.signedPreKey.keyId || '').slice(0, 64),
+            encJwk: pub.signedPreKey.encJwk,
+            sig: String(pub.signedPreKey.sig).slice(0, 512),
+          }
+        : null;
     return {
-      v: Number(pub.v || 2),
-      alg: String(pub.alg || 'ECDH-P256+ECDSA-P256').slice(0, 64),
+      v: Number(pub.v || 3),
+      alg: String(pub.alg || 'X3DH+ECDH-P256+ECDSA-P256').slice(0, 64),
       encJwk: pub.encJwk,
       signJwk: pub.signJwk,
       fingerprint: String(pub.fingerprint).slice(0, 128),
+      signedPreKey,
       retiredSignKeys,
       updatedAt: String(pub.updatedAt || new Date().toISOString()),
     };

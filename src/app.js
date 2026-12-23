@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -42,7 +43,7 @@ export function createChatApp(options = {}) {
       methods: ['GET', 'POST', 'DELETE'],
       credentials: true,
     },
-    maxHttpBufferSize: 6 * 1024 * 1024,
+    maxHttpBufferSize: 10 * 1024 * 1024,
   });
 
   const store = createChatStore(options.dataDir);
@@ -74,8 +75,69 @@ export function createChatApp(options = {}) {
     return candidate;
   }
 
-  app.use(cors({ origin: corsOrigin, credentials: true }));
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'geolocation=(), payment=(), usb=()');
+    next();
+  });
+  app.use(
+    cors({
+      origin: corsOrigin,
+      methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization'],
+      credentials: true,
+    })
+  );
   app.use(express.json({ limit: '3mb' }));
+
+  const rateBuckets = new Map();
+  function rateLimit(keyPrefix, maxRequests = 60, windowMs = 60_000) {
+    return (req, res, next) => {
+      const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+      const bucketKey = `${keyPrefix}:${ip}`;
+      const now = Date.now();
+      let bucket = rateBuckets.get(bucketKey);
+      if (!bucket || now - bucket.start > windowMs) {
+        bucket = { start: now, count: 0 };
+        rateBuckets.set(bucketKey, bucket);
+      }
+      bucket.count += 1;
+      if (bucket.count > maxRequests) {
+        res.status(429).json({ ok: false, error: 'Too many requests. Please wait a moment and try again.' });
+        return;
+      }
+      next();
+    };
+  }
+
+  function extractSessionToken(req) {
+    const authHeader = req.get('authorization') || '';
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      return authHeader.slice(7).trim();
+    }
+    return String(req.body?.sessionToken || req.query?.sessionToken || '').trim();
+  }
+
+  function requireSessionUser(req, res, expectedUserId = null) {
+    const token = extractSessionToken(req);
+    const tokenPayload = verifyAuthToken(token, store.getAuthSecret());
+    if (!tokenPayload || tokenPayload.purpose !== 'session') {
+      res.status(401).json({ ok: false, error: 'Valid session token required.' });
+      return null;
+    }
+    if (expectedUserId) {
+      const expected = normalizeUserId(expectedUserId);
+      if (tokenPayload.sub !== expected) {
+        res.status(403).json({ ok: false, error: 'Access denied for this user resource.' });
+        return null;
+      }
+    }
+    return tokenPayload.sub;
+  }
+
+  const authRateLimit = rateLimit('auth', options.authRateLimitMax ?? 60, 60_000);
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -191,8 +253,44 @@ export function createChatApp(options = {}) {
     res.json({ ok: true, backup: store.getUserE2eeBackup(id) });
   });
 
+  app.get('/api/call/ice-config', (req, res) => {
+    const authedUserId = requireSessionUser(req, res);
+    if (!authedUserId) return;
+
+    const iceServers = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+    ];
+    const turnCfg = options.turnConfig || {};
+    const rawTurnUrls = String(turnCfg.urls ?? process.env.TURN_URLS ?? '').trim();
+    const turnUrls = rawTurnUrls
+      ? rawTurnUrls.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const turnSecret = String(turnCfg.secret ?? process.env.TURN_SECRET ?? '').trim();
+    const turnUsername = String(turnCfg.username ?? process.env.TURN_USERNAME ?? '').trim();
+    const turnPassword = String(turnCfg.password ?? process.env.TURN_PASSWORD ?? '').trim();
+
+    let hasTurnRelay = false;
+    if (turnUrls.length > 0 && turnSecret) {
+      const expiry = Math.floor(Date.now() / 1000) + 12 * 3600;
+      const username = `${expiry}:${authedUserId}`;
+      const credential = crypto.createHmac('sha1', turnSecret).update(username).digest('base64');
+      iceServers.push({ urls: turnUrls, username, credential });
+      hasTurnRelay = true;
+    } else if (turnUrls.length > 0 && turnUsername && turnPassword) {
+      iceServers.push({ urls: turnUrls, username: turnUsername, credential: turnPassword });
+      hasTurnRelay = true;
+    }
+
+    res.json({ ok: true, iceServers, hasTurnRelay });
+  });
+
   app.get('/api/users', (req, res) => {
     const currentUserId = req.query.currentUserId ? String(req.query.currentUserId) : null;
+    if (currentUserId) {
+      const authed = requireSessionUser(req, res, currentUserId);
+      if (!authed) return;
+    }
     const hasPaging =
       req.query.limit !== undefined ||
       req.query.offset !== undefined ||
@@ -232,7 +330,7 @@ export function createChatApp(options = {}) {
     }
   });
 
-  app.post('/api/auth/join', (req, res) => {
+  app.post('/api/auth/join', authRateLimit, (req, res) => {
     try {
       const { user, sessionToken } = store.authenticateUser(req.body || {});
       io.emit('users:updated', store.listContactsForUser(null));
@@ -353,7 +451,7 @@ export function createChatApp(options = {}) {
     }
   });
 
-  app.post('/api/auth/webauthn/login-verify', (req, res) => {
+  app.post('/api/auth/webauthn/login-verify', authRateLimit, (req, res) => {
     try {
       const { username, challenge, credential } = req.body || {};
       const id = normalizeUserId(username);
@@ -389,6 +487,8 @@ export function createChatApp(options = {}) {
 
   app.get('/api/messages/:userId/:peerId', (req, res) => {
     const { userId, peerId } = req.params;
+    const authed = requireSessionUser(req, res, userId);
+    if (!authed) return;
     const hasPaging = req.query.limit !== undefined || req.query.beforeId !== undefined;
     if (hasPaging) {
       const page = store.getMessagesPage(userId, peerId, {
@@ -409,6 +509,8 @@ export function createChatApp(options = {}) {
 
   app.delete('/api/messages/:userId/:peerId', (req, res) => {
     const { userId, peerId } = req.params;
+    const authed = requireSessionUser(req, res, userId);
+    if (!authed) return;
     const conversationId = store.clearConversation(userId, peerId);
     io.to(`user:${userId}`).to(`user:${peerId}`).emit('chat:cleared', { conversationId });
     res.json({ ok: true, conversationId });

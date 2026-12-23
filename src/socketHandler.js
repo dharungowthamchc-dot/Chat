@@ -2,53 +2,79 @@ import crypto from 'node:crypto';
 import { BOT_USER_ID, getConversationId } from './store.js';
 import { generateBotReply } from './botService.js';
 
-const ALLOWED_IMAGE_RE = /^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
-const ALLOWED_AUDIO_RE =
-  /^data:audio\/(webm|ogg|mp4|mpeg|wav|aac|x-m4a)(?:;codecs=[a-zA-Z0-9._-]+)?;base64,[A-Za-z0-9+/=]+$/;
-const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024; // 3 MB base64 cap
-const MAX_ENCRYPTED_CIPHERTEXT_BYTES = 5.5 * 1024 * 1024; // 5.5 MB ciphertext cap for encrypted media
+const DATA_URL_RE =
+  /^data:([a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+)?(?:;[a-zA-Z0-9=._-]+)*;base64,([A-Za-z0-9+/=]+)$/;
+const MAX_ATTACHMENT_BYTES = 6 * 1024 * 1024; // 6 MB base64 cap (~4.2 MB raw file)
+const MAX_ENCRYPTED_CIPHERTEXT_BYTES = 7.5 * 1024 * 1024; // 7.5 MB ciphertext cap for encrypted media
 
 function validateEncryptedEnvelope(env) {
   if (!env || typeof env !== 'object') return null;
   const ciphertext = String(env.ciphertext || '');
   const iv = String(env.iv || '');
-  const epk = env.epk;
-  const wrappedKeys = env.wrappedKeys;
-  if (!ciphertext || ciphertext.length > MAX_ENCRYPTED_CIPHERTEXT_BYTES || !iv || !epk || !wrappedKeys) {
+  const version = Number(env.v || 2);
+  const hasV2 = Boolean(env.epk && env.wrappedKeys);
+  const hasV3 = Boolean(version >= 3 && env.dhPub);
+  if (!ciphertext || ciphertext.length > MAX_ENCRYPTED_CIPHERTEXT_BYTES || !iv || (!hasV2 && !hasV3)) {
     throw new Error('Malformed end-to-end encrypted payload.');
   }
-  return {
-    v: Number(env.v || 2),
-    alg: String(env.alg || 'ECDH-P256+HKDF-SHA256+AES-256-GCM+ECDSA-P256').slice(0, 80),
-    epk,
+  const clean = {
+    v: version,
+    alg: String(env.alg || 'ECDH-P256+HKDF-SHA256+AES-256-GCM+ECDSA-P256').slice(0, 96),
     iv,
     ciphertext,
-    wrappedKeys,
     senderFingerprint: env.senderFingerprint ? String(env.senderFingerprint).slice(0, 128) : null,
     sig: env.sig ? String(env.sig).slice(0, 512) : null,
   };
+  if (hasV2) {
+    clean.epk = env.epk;
+    clean.wrappedKeys = env.wrappedKeys;
+  }
+  if (hasV3) {
+    clean.dhPub = env.dhPub;
+    clean.n = Math.max(0, Number(env.n || 0));
+    clean.pn = Math.max(0, Number(env.pn || 0));
+    if (env.ekPub) clean.ekPub = env.ekPub;
+    if (env.spkId) clean.spkId = String(env.spkId).slice(0, 64);
+  }
+  return clean;
+}
+
+function classifyAttachmentKind(mimeType) {
+  if (/^image\/(png|jpeg|jpg|gif|webp|bmp|avif)$/.test(mimeType)) return 'image';
+  if (mimeType.startsWith('audio/')) return 'audio';
+  if (/^video\/(mp4|webm|ogg|quicktime)$/.test(mimeType)) return 'video';
+  return 'file';
 }
 
 function validateAttachment(attachment) {
   if (!attachment) return null;
-  const dataUrl = String(attachment.dataUrl || '');
-  const isImage = ALLOWED_IMAGE_RE.test(dataUrl);
-  const isAudio = !isImage && ALLOWED_AUDIO_RE.test(dataUrl);
-  if ((!isImage && !isAudio) || dataUrl.length > MAX_ATTACHMENT_BYTES) {
-    throw new Error(
-      'Only PNG/JPEG/GIF/WebP images or WebM/OGG/MP3/WAV/M4A audio under 3 MB are supported.'
-    );
+  const rawDataUrl = String(attachment.dataUrl || '').trim();
+  const match = DATA_URL_RE.exec(rawDataUrl);
+  if (!match || rawDataUrl.length > MAX_ATTACHMENT_BYTES) {
+    throw new Error('Attachment must be a valid encoded file under 4 MB.');
   }
-  const defaultName = isAudio ? 'voice-message.webm' : 'image';
-  const name = String(attachment.name || defaultName).slice(0, 80);
-  const mimeType = dataUrl.slice(5, dataUrl.indexOf(';base64,'));
+  const mimeType = match[1] ? match[1].toLowerCase() : 'application/octet-stream';
+  const base64Body = match[2];
+  const dataUrl = match[1] ? rawDataUrl : `data:${mimeType};base64,${base64Body}`;
+  const kind = classifyAttachmentKind(mimeType);
+  const defaultName =
+    kind === 'audio' ? 'voice-message.webm' : kind === 'image' ? 'image' : kind === 'video' ? 'video.mp4' : 'attachment';
+  const name = String(attachment.name || defaultName)
+    .replace(/[\r\n]/g, '')
+    .slice(0, 120);
+  const computedBytes = Math.floor((base64Body.replace(/=+$/, '').length * 3) / 4);
+  const sizeBytes = Number.isFinite(Number(attachment.sizeBytes))
+    ? Math.max(0, Math.round(Number(attachment.sizeBytes)))
+    : computedBytes;
+
   const result = {
     name,
     dataUrl,
     mimeType,
-    kind: isAudio ? 'audio' : 'image',
+    kind,
+    sizeBytes,
   };
-  if (isAudio && Number.isFinite(Number(attachment.durationSeconds))) {
+  if (kind === 'audio' && Number.isFinite(Number(attachment.durationSeconds))) {
     result.durationSeconds = Math.max(0, Math.min(3600, Math.round(Number(attachment.durationSeconds))));
   }
   return result;
@@ -251,8 +277,12 @@ export function registerSocketHandlers(io, store, options = {}) {
           store.unregisterSocket(previousUserId, socket.id);
         }
 
+        const wasOnlineBefore = store.isUserOnline(user.id);
         socket.data.userId = user.id;
         socket.data.visible = payload.visible !== false;
+        socket.data.clientInstanceId = payload.clientInstanceId
+          ? String(payload.clientInstanceId).slice(0, 64)
+          : null;
         socket.join(`user:${user.id}`);
         store.registerSocket(user.id, socket.id);
 
@@ -275,18 +305,22 @@ export function registerSocketHandlers(io, store, options = {}) {
           }
         }
 
-        const contactsPage = store.listContactsPage(user.id, { offset: 0, limit: 15 });
-        broadcastUsersList();
+        const contactsPage = payload.standby
+          ? null
+          : store.listContactsPage(user.id, { offset: 0, limit: 15 });
+        if (!wasOnlineBefore || !payload.standby) {
+          broadcastUsersList();
+        }
 
         if (typeof callback === 'function') {
           callback({
             ok: true,
             user: store.getUser(user.id),
-            contacts: contactsPage.users,
-            contactsHasMore: contactsPage.hasMore,
-            contactsTotal: contactsPage.total,
+            contacts: contactsPage ? contactsPage.users : undefined,
+            contactsHasMore: contactsPage ? contactsPage.hasMore : undefined,
+            contactsTotal: contactsPage ? contactsPage.total : undefined,
             sessionToken,
-            e2eeKeyBackup: store.getUserE2eeBackup(user.id),
+            e2eeKeyBackup: payload.standby ? undefined : store.getUserE2eeBackup(user.id),
           });
         }
 
@@ -325,7 +359,7 @@ export function registerSocketHandlers(io, store, options = {}) {
         const encryptedPayload = validateEncryptedEnvelope(payload.encryptedPayload);
         const text = encryptedPayload ? '' : String(payload.text || '').trim();
         const attachment = encryptedPayload ? null : validateAttachment(payload.attachment);
-        const allowedMsgTypes = ['text', 'image', 'audio'];
+        const allowedMsgTypes = ['text', 'image', 'audio', 'video', 'file'];
         const requestedType = allowedMsgTypes.includes(payload.type) ? payload.type : 'text';
 
         if (!recipientId) {
@@ -336,6 +370,19 @@ export function registerSocketHandlers(io, store, options = {}) {
         }
         if (!encryptedPayload && !text && !attachment) {
           throw new Error('Message text or attachment is required.');
+        }
+
+        const isInlineBotCommand = /^@(?:jarvis|bot)\b/i.test(text);
+        const senderRec = store.getUser(senderId);
+        const recipientRec = store.getUser(recipientId);
+        if (
+          !encryptedPayload &&
+          recipientId !== BOT_USER_ID &&
+          !isInlineBotCommand &&
+          senderRec?.e2eePublicKey?.encJwk &&
+          recipientRec?.e2eePublicKey?.encJwk
+        ) {
+          throw new Error('Plaintext messages are blocked between E2EE-enabled users.');
         }
 
         const message = store.addMessage({
@@ -362,13 +409,21 @@ export function registerSocketHandlers(io, store, options = {}) {
                 ? '🔒 Encrypted voice message'
                 : message.type === 'image'
                   ? '🔒 Encrypted photo'
-                  : '🔒 New encrypted message';
+                  : message.type === 'video'
+                    ? '🔒 Encrypted video'
+                    : message.type === 'file'
+                      ? '🔒 Encrypted file'
+                      : '🔒 New encrypted message';
           } else {
             body =
               message.attachment && !message.text
                 ? message.type === 'audio'
                   ? '🎤 Voice message'
-                  : '📷 Photo'
+                  : message.type === 'image'
+                    ? '📷 Photo'
+                    : message.type === 'video'
+                      ? '🎬 Video'
+                      : `📎 ${message.attachment.name || 'File'}`
                 : message.text;
           }
           dispatchUserPush(recipientId, {
@@ -675,7 +730,10 @@ export function registerSocketHandlers(io, store, options = {}) {
         callId,
         byUserId: userId,
       });
-      socket.to(`user:${userId}`).emit('call:sync-close', { callId });
+      socket.to(`user:${userId}`).emit('call:sync-close', {
+        callId,
+        byClientInstanceId: socket.data.clientInstanceId || null,
+      });
       if (typeof callback === 'function') callback({ ok: true });
     });
 
