@@ -215,3 +215,92 @@ export async function translateCallText({
   setCache(cacheKey, payload);
   return payload;
 }
+
+/**
+ * Transcribes and translates an encoded microphone audio clip when an AI speech/LLM key is configured.
+ */
+export async function translateSpokenAudio({
+  audioBase64,
+  mimeType = 'audio/webm',
+  sourceLang = 'en-US',
+  targetLang = 'en-US',
+  fetchFn = globalThis.fetch,
+}) {
+  const cleanB64 = String(audioBase64 || '').trim();
+  if (!cleanB64 || cleanB64.length > 2 * 1024 * 1024) {
+    throw new Error('Valid audio clip under 2 MB is required.');
+  }
+  const sourceShort = normalizeLangShortCode(sourceLang);
+  const targetShort = normalizeLangShortCode(targetLang);
+  if (!targetShort || targetShort === 'auto') {
+    throw new Error('Target language is required.');
+  }
+  if (typeof fetchFn !== 'function') {
+    throw new Error('Audio translation transport unavailable.');
+  }
+
+  const geminiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (geminiKey) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9000);
+    try {
+      const model = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+      const prompt = [
+        `Listen to this spoken audio clip (expected spoken language code "${sourceShort}").`,
+        `Respond ONLY with valid JSON: {"originalText":"...","translatedText":"..."} where translatedText is translated cleanly into language code "${targetShort}".`,
+        'If there is silence or no speech, return {"originalText":"","translatedText":""}.',
+      ].join(' ');
+      const res = await fetchFn(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { text: prompt },
+                {
+                  inlineData: {
+                    mimeType: String(mimeType || 'audio/webm').split(';')[0],
+                    data: cleanB64,
+                  },
+                },
+              ],
+            },
+          ],
+          generationConfig: { temperature: 0.1, maxOutputTokens: 300 },
+        }),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        const rawText = String(json?.candidates?.[0]?.content?.parts?.[0]?.text || '')
+          .replace(/^```json\s*/i, '')
+          .replace(/```$/i, '')
+          .trim();
+        if (rawText) {
+          const parsed = JSON.parse(rawText);
+          return {
+            ok: true,
+            originalText: String(parsed.originalText || '').trim(),
+            translatedText: String(parsed.translatedText || '').trim(),
+            sourceLang: sourceShort,
+            targetLang: targetShort,
+            provider: 'gemini-audio',
+          };
+        }
+      }
+    } catch {
+      // Fall through cleanly if parsing or Gemini fails
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    ok: false,
+    unavailable: true,
+    error: 'Cloud audio transcription key is not configured on backend.',
+  };
+}

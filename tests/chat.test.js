@@ -1463,8 +1463,29 @@ test('All file formats (PDF, ZIP/binary, video) can be sent, received, and size-
 
 test('Live call translation API enforces auth, translates text, and relays call:translate-pref & call:caption', async () => {
   const dataDir = createTempDir();
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = '';
   const mockTranslateFetch = async (targetUrl) => {
-    assert.match(String(targetUrl), /translate\.googleapis\.com/);
+    const urlStr = String(targetUrl);
+    if (urlStr.includes('generativelanguage.googleapis.com')) {
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: '{"originalText":"How are you","translatedText":"நீங்கள் எப்படி இருக்கிறீர்கள்"}',
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    }
+    assert.match(urlStr, /translate\.googleapis\.com/);
     return {
       ok: true,
       json: async () => [[['வணக்கம் நண்பரே', 'Hello friend', null, null, 10]], null, 'en'],
@@ -1519,6 +1540,27 @@ test('Live call translation API enforces auth, translates text, and relays call:
     assert.equal(trRes.sourceLang, 'en');
     assert.equal(trRes.targetLang, 'ta');
 
+    // Audio clip speech-translation endpoint when Gemini key is configured
+    process.env.GEMINI_API_KEY = 'mock-gemini-key';
+    const audioTrRes = await fetch(`${baseUrl}/api/translate-audio`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${aliceConn.auth.sessionToken}`,
+      },
+      body: JSON.stringify({
+        audioBase64: Buffer.from('fake-webm-audio').toString('base64'),
+        mimeType: 'audio/webm',
+        sourceLang: 'en-US',
+        targetLang: 'ta-IN',
+      }),
+    }).then((r) => r.json());
+    assert.equal(audioTrRes.ok, true);
+    assert.equal(audioTrRes.originalText, 'How are you');
+    assert.equal(audioTrRes.translatedText, 'நீங்கள் எப்படி இருக்கிறீர்கள்');
+    assert.equal(audioTrRes.provider, 'gemini-audio');
+    process.env.GEMINI_API_KEY = '';
+
     // Start an audio call and verify bidirectional call:translate-pref & call:caption relay
     const bobIncoming = waitForEvent(bobClient, 'call:incoming');
     const inviteRes = await new Promise((resolve) => {
@@ -1558,6 +1600,11 @@ test('Live call translation API enforces auth, translates text, and relays call:
     assert.equal(aliceCap.translatedText, 'I am doing fine');
     assert.equal(aliceCap.captionId, 'c1');
   } finally {
+    if (prevGeminiKey === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevGeminiKey;
+    }
     aliceClient?.disconnect();
     bobClient?.disconnect();
     await new Promise((resolve) => io.close(resolve));
