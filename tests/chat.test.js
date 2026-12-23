@@ -1460,3 +1460,108 @@ test('All file formats (PDF, ZIP/binary, video) can be sent, received, and size-
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Live call translation API enforces auth, translates text, and relays call:translate-pref & call:caption', async () => {
+  const dataDir = createTempDir();
+  const mockTranslateFetch = async (targetUrl) => {
+    assert.match(String(targetUrl), /translate\.googleapis\.com/);
+    return {
+      ok: true,
+      json: async () => [[['வணக்கம் நண்பரே', 'Hello friend', null, null, 10]], null, 'en'],
+    };
+  };
+  const { server, io } = createChatApp({
+    dataDir,
+    corsOrigin: '*',
+    botDelayMs: 20,
+    translateFetch: mockTranslateFetch,
+  });
+
+  await new Promise((resolve) => server.listen(0, resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let aliceClient;
+  let bobClient;
+
+  try {
+    const aliceConn = await loginSocket(baseUrl, {
+      username: 'alice',
+      displayName: 'Alice',
+      password: 'alice-secret',
+    });
+    aliceClient = aliceConn.client;
+    const bobConn = await loginSocket(baseUrl, {
+      username: 'bob',
+      displayName: 'Bob',
+      password: 'bob-secret',
+    });
+    bobClient = bobConn.client;
+
+    const unauth = await fetch(`${baseUrl}/api/translate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Hello', sourceLang: 'en-US', targetLang: 'ta-IN' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    const trRes = await fetch(`${baseUrl}/api/translate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${aliceConn.auth.sessionToken}`,
+      },
+      body: JSON.stringify({ text: 'Hello friend', sourceLang: 'en-US', targetLang: 'ta-IN' }),
+    }).then((r) => r.json());
+
+    assert.equal(trRes.ok, true);
+    assert.equal(trRes.translatedText, 'வணக்கம் நண்பரே');
+    assert.equal(trRes.sourceLang, 'en');
+    assert.equal(trRes.targetLang, 'ta');
+
+    // Start an audio call and verify bidirectional call:translate-pref & call:caption relay
+    const bobIncoming = waitForEvent(bobClient, 'call:incoming');
+    const inviteRes = await new Promise((resolve) => {
+      aliceClient.emit('call:invite', { targetUserId: 'bob', callType: 'audio' }, resolve);
+    });
+    assert.equal(inviteRes.ok, true);
+    await bobIncoming;
+    await new Promise((resolve) => {
+      bobClient.emit('call:accept', { callId: inviteRes.callId }, resolve);
+    });
+
+    const bobPrefPromise = waitForEvent(bobClient, 'call:translate-pref');
+    aliceClient.emit('call:translate-pref', {
+      callId: inviteRes.callId,
+      prefId: 'p1',
+      enabled: true,
+      spokenLang: 'en-US',
+      targetLang: 'ta-IN',
+      mutualSync: true,
+    });
+    const bobPref = await bobPrefPromise;
+    assert.equal(bobPref.enabled, true);
+    assert.equal(bobPref.spokenLang, 'en-US');
+    assert.equal(bobPref.targetLang, 'ta-IN');
+
+    const aliceCapPromise = waitForEvent(aliceClient, 'call:caption');
+    bobClient.emit('call:caption', {
+      callId: inviteRes.callId,
+      captionId: 'c1',
+      speakerName: 'Bob',
+      originalText: 'நான் நலமாக இருக்கிறேன்',
+      translatedText: 'I am doing fine',
+      sourceLang: 'ta-IN',
+      targetLang: 'en-US',
+    });
+    const aliceCap = await aliceCapPromise;
+    assert.equal(aliceCap.translatedText, 'I am doing fine');
+    assert.equal(aliceCap.captionId, 'c1');
+  } finally {
+    aliceClient?.disconnect();
+    bobClient?.disconnect();
+    await new Promise((resolve) => io.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

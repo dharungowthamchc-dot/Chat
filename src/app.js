@@ -11,6 +11,7 @@ import { createChatStore, normalizeUserId } from './store.js';
 import { registerSocketHandlers } from './socketHandler.js';
 import { createPushService } from './pushService.js';
 import { generateBotReply, getJarvisCapabilities } from './botService.js';
+import { translateCallText } from './translateService.js';
 import {
   createChallengeStore,
   signAuthToken,
@@ -283,6 +284,23 @@ export function createChatApp(options = {}) {
     }
 
     res.json({ ok: true, iceServers, hasTurnRelay });
+  });
+
+  app.post('/api/translate', rateLimit('translate', 120, 60_000), async (req, res) => {
+    const authedUserId = requireSessionUser(req, res);
+    if (!authedUserId) return;
+    try {
+      const { text, sourceLang, targetLang } = req.body || {};
+      const translated = await translateCallText({
+        text,
+        sourceLang,
+        targetLang,
+        fetchFn: options.translateFetch || globalThis.fetch,
+      });
+      res.json(translated);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || 'Translation failed.' });
+    }
   });
 
   app.get('/api/users', (req, res) => {

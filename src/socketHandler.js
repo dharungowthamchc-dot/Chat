@@ -762,6 +762,39 @@ export function registerSocketHandlers(io, store, options = {}) {
       }));
     });
 
+    socket.on('call:translate-pref', (payload = {}) => {
+      relayCallSignal(socket, payload, 'call:translate-pref', (p) =>
+        p.encryptedSignal
+          ? { prefId: p.prefId ? String(p.prefId).slice(0, 64) : null, encryptedSignal: p.encryptedSignal }
+          : {
+              prefId: p.prefId ? String(p.prefId).slice(0, 64) : null,
+              enabled: Boolean(p.enabled),
+              spokenLang: p.spokenLang ? String(p.spokenLang).slice(0, 24) : 'en-US',
+              targetLang: p.targetLang ? String(p.targetLang).slice(0, 24) : 'auto',
+              mutualSync: p.mutualSync !== false,
+            }
+      );
+    });
+
+    socket.on('call:caption', (payload = {}) => {
+      relayCallSignal(socket, payload, 'call:caption', (p) =>
+        p.encryptedSignal
+          ? {
+              captionId: p.captionId ? String(p.captionId).slice(0, 64) : null,
+              encryptedSignal: p.encryptedSignal,
+            }
+          : {
+              captionId: p.captionId ? String(p.captionId).slice(0, 64) : null,
+              speakerName: String(p.speakerName || '').slice(0, 80),
+              originalText: String(p.originalText || '').slice(0, 600),
+              translatedText: String(p.translatedText || '').slice(0, 600),
+              sourceLang: String(p.sourceLang || '').slice(0, 24),
+              targetLang: String(p.targetLang || '').slice(0, 24),
+              createdAt: p.createdAt ? String(p.createdAt).slice(0, 40) : new Date().toISOString(),
+            }
+      );
+    });
+
     socket.on('call:end', (payload = {}) => {
       const userId = socket.data.userId;
       const callId = String(payload.callId || '');
